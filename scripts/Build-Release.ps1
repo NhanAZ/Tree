@@ -3,7 +3,9 @@ param([string]$MakeNsis = 'makensis.exe')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $env:CARGO_TARGET_DIR = Join-Path $PWD 'target\public'
-$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=/home/builder"
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=/home/builder" + [char]31 + "--remap-path-prefix=$PWD=/src/tree"
+# Use release-mode assertions for native C dependencies built by cc-rs.
+$env:CFLAGS_x86_64_pc_windows_msvc = '/DNDEBUG'
 cargo build --release --locked
 if ($LASTEXITCODE) { throw 'Build failed' }
 $app = Join-Path $env:CARGO_TARGET_DIR 'release\tree.exe'

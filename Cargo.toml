@@ -45,3 +45,8 @@ embed-resource = "3"
 [dev-dependencies]
 ntfs-ng = { version = "0.1.2", features = ["testing"] }
 resvg = { version = "0.45", default-features = false }
+
+# GPUI pins Taffy 0.9.0, which requires grid ^0.18. Forward its small
+# API surface to patched upstream grid until GPUI updates Taffy.
+[patch.crates-io]
+grid = { path = "compat/grid" }
