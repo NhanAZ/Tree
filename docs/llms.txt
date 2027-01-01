@@ -1,0 +1,14 @@
+# Tree by NhanAZ
+
+> Free MIT-licensed Windows 10 and 11 x64 disk usage explorer. Rust and GPUI desktop application. Also available as a portable ZIP.
+
+Tree displays logical file sizes in a folder tree, interactive treemap and circular storage map. It finds up to 100 largest files matching a name. Normal scans run without elevation. Direct NTFS Master File Table access is optional. Regular fixed-drive sessions can load saved local indexes and follow Windows change notifications. After a full exit, the app verifies the snapshot in the background. It requires explicit confirmation for deletion.
+
+## Official resources
+
+- [Project](https://github.com/NhanAZ/Tree)
+- [Current downloads](https://github.com/NhanAZ/Tree/releases/latest)
+- [Usage and limitations](https://raw.githubusercontent.com/NhanAZ/Tree/main/GUIDE.md)
+- [Benchmarks and methodology](https://raw.githubusercontent.com/NhanAZ/Tree/main/BENCHMARK.md)
+- [Signature verification and security reporting](https://raw.githubusercontent.com/NhanAZ/Tree/main/SECURITY.md)
+- [Source license](https://raw.githubusercontent.com/NhanAZ/Tree/main/LICENSE)

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tree — Free disk space analyzer for Windows 10 and 11</title>
+  <meta name="description" content="Find large files and compare folder sizes in a Windows treemap. Tree is a free, open-source disk usage analyzer with local indexing and an optional portable ZIP.">
+  <link rel="canonical" href="https://nhanaz.github.io/Tree/">
+  <link rel="icon" type="image/png" href="images/tree.png">
+  <link rel="stylesheet" href="style.css">
+  <meta name="color-scheme" content="light dark">
+  <meta property="og:title" content="Tree — Disk space analyzer for Windows">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://nhanaz.github.io/Tree/">
+  <meta property="og:image" content="https://nhanaz.github.io/Tree/images/treemap.jpg">
+  <meta property="og:image:alt" content="Tree comparing the sizes of projects, media and backups on a sample drive">
+  <meta property="og:description" content="Explore a drive as an interactive treemap. Find the largest files, see folder sizes and follow changes locally.">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Tree",
+    "url": "https://nhanaz.github.io/Tree/",
+    "description": "Open-source disk space analyzer for Windows with a folder tree, interactive treemap and largest-file search.",
+    "operatingSystem": "Windows 10 or 11 x64",
+    "applicationCategory": "UtilitiesApplication",
+    "softwareVersion": "0.1.0",
+    "isAccessibleForFree": true,
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+    "author": {"@type": "Person", "name": "NhanAZ", "url": "https://github.com/NhanAZ"},
+    "sameAs": "https://github.com/NhanAZ/Tree",
+    "license": "https://github.com/NhanAZ/Tree/blob/main/LICENSE",
+    "downloadUrl": "https://github.com/NhanAZ/Tree/releases/latest",
+    "screenshot": "https://nhanaz.github.io/Tree/images/treemap.jpg"
+  }
+  </script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="./"><img src="images/tree.png" width="36" height="36" alt="">Tree</a>
+    <nav aria-label="Project">
+      <a href="#questions">FAQ</a>
+      <a href="https://github.com/NhanAZ/Tree/blob/main/GUIDE.md">Guide</a>
+      <a href="https://github.com/NhanAZ/Tree">GitHub ↗</a>
+    </nav>
+  </header>
+  <main>
+    <section class="intro">
+      <h1>Where did your<br>disk space go?</h1>
+      <p>Tree is a free disk space analyzer for Windows. See which folders fill your drive and open the largest files in Explorer.</p>
+      <div class="links">
+        <a class="download" href="https://github.com/NhanAZ/Tree/releases/latest/download/Tree-Setup-Windows-x64.exe">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><path d="M1 1h7v7H1zm9 0h7v7h-7zM1 10h7v7H1zm9 0h7v7h-7z"/></svg>
+          Download for Windows
+        </a>
+        <a href="https://github.com/NhanAZ/Tree/releases/latest/download/Tree-Portable-Windows-x64.zip">Portable ZIP ↓</a>
+      </div>
+      <small>Windows 10 and 11 · x64 · <a href="https://github.com/NhanAZ/Tree/releases/latest">Release notes and checksums</a></small>
+    </section>
+    <section class="preview" aria-label="App screenshots">
+      <div class="switch" hidden>
+        <button aria-pressed="true" data-image="map">Treemap</button>
+        <button aria-pressed="false" data-image="list">Tree view</button>
+      </div>
+      <figure id="map">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="images/treemap-dark.jpg">
+          <img src="images/treemap.jpg" width="1162" height="766" alt="The Treemap view sizes rectangles by storage use. Projects occupies the largest rectangle on this sample drive.">
+        </picture>
+        <figcaption>Each rectangle represents a file or folder. Double-click a folder to explore it.</figcaption>
+      </figure>
+      <figure id="list" hidden>
+        <img src="images/tree-view.jpg" width="1162" height="766" alt="A sample Projects folder expanded to show six subfolders with their sizes and file counts.">
+        <figcaption>Expand folders to compare sizes, item counts and each folder’s share of its parent.</figcaption>
+      </figure>
+    </section>
+    <section id="questions">
+      <h2>Common questions</h2>
+      <details open><summary>How do I find the largest files on my PC?</summary><p>Choose a drive or folder under New scan, then select Largest files. Tree lists up to 100 files in descending size order. Enter part of a filename to narrow the results.</p></details>
+      <details><summary>Does Tree need administrator rights?</summary><p>No. Tree works with regular permissions. For a whole NTFS drive, you can restart as administrator to try reading the Master File Table directly.</p></details>
+      <details><summary>Does my file list stay on my computer?</summary><p>Yes. Tree keeps its index locally. Saved snapshots contain unencrypted file names, hierarchy, sizes and root identity. Turn off Save index locally in Preferences to remove them.</p></details>
+      <details><summary>What happens when I reopen Tree?</summary><p>Tree can load the saved snapshot and verify it in the background. Deletion stays disabled during verification. On fixed drives in a regular session, live updates follow changes in batches. You can also keep Tree running in the system tray.</p></details>
+      <details><summary>Does Tree clean up files automatically?</summary><p>No. You choose what to remove and confirm each deletion. Review the path and contents first. Moving a folder to the Recycle Bin can include newly added files.</p></details>
+    </section>
+  </main>
+  <footer>
+    <a href="https://github.com/NhanAZ/Tree/blob/main/LICENSE">Open source · MIT</a>
+    <a href="https://github.com/NhanAZ/Tree/blob/main/SECURITY.md">Verify downloads</a>
+    <a href="https://github.com/NhanAZ/Tree/issues">Report an issue</a>
+  </footer>
+  <script>
+    const controls = document.querySelector('.switch')
+    controls.hidden = false
+    controls.addEventListener('click', event => {
+      const target = event.target.dataset.image
+      if (!target) return
+      for (const button of controls.children) {
+        const active = button.dataset.image === target
+        button.setAttribute('aria-pressed', String(active))
+        document.getElementById(button.dataset.image).hidden = !active
+      }
+    })
+  </script>
+</body>
+</html>

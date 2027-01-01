@@ -1,0 +1,47 @@
+[package]
+name = "tree"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Windows disk space analyzer with an interactive treemap, folder sizes and live updates"
+repository = "https://github.com/NhanAZ/Tree"
+homepage = "https://nhanaz.github.io/Tree/"
+readme = "README.md"
+keywords = ["windows", "disk-usage", "treemap", "ntfs", "gpui"]
+categories = ["filesystem", "visualization"]
+publish = false
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui-component = "=0.5.1"
+rust-embed = "8"
+rayon = "1.11"
+unicode-segmentation = "1"
+ntfs-ng = "0.1.2"
+anyhow = "1"
+windows-registry = "0.5"
+tempfile = "3"
+crc32fast = "1"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO",
+    "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+windows = { version = "0.61", features = [
+    "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+codegen-units = 16
+strip = "debuginfo"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+ntfs-ng = { version = "0.1.2", features = ["testing"] }
+resvg = { version = "0.45", default-features = false }

@@ -1,0 +1,17 @@
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+end_of_line = lf
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,html,css,json}]
+indent_size = 2
+
+[*.nsi]
+end_of_line = crlf
+charset = utf-8-bom
+indent_size = 2

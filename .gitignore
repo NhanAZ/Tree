@@ -1,0 +1,15 @@
+/target/
+/dist/
+.env
+.env.*
+*.pdb
+*.idx
+*.key
+*.pem
+*.pfx
+*.p12
+*.log
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
