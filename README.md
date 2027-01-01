@@ -15,8 +15,8 @@
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/treemap-dark.jpg">
-  <img src="docs/images/treemap.jpg" alt="Tree shows a sample 113 GB Windows drive as a treemap. Projects leads at 40.64 GB, followed by Media and Backups." width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/treemap-dark.png">
+  <img src="docs/images/treemap.png" alt="Tree shows a sample 113 GB Windows drive as a treemap. Projects leads at 40.64 GB, followed by Media and Backups." width="100%">
 </picture>
 
 Tree is a free, open-source disk usage explorer for **Windows 10 and 11 x64**. It runs locally, works without administrator access, and needs no account. The desktop interface is built with Rust and GPUI.
@@ -33,7 +33,10 @@ Tree is a free, open-source disk usage explorer for **Windows 10 and 11 x64**. I
 <details>
 <summary>See the same sample drive in Tree view</summary>
 
-![Tree view with Projects expanded, showing folder totals, share of parent, file and folder counts](docs/images/tree-view.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tree-view-dark.png">
+  <img src="docs/images/tree-view.png" alt="Tree view with Projects expanded, showing folder totals, share of parent, file and folder counts" width="100%">
+</picture>
 
 The screenshots use synthetic files and folders. The circular storage map stays visible as you change views.
 

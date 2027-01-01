@@ -7,6 +7,12 @@
 5. Sign the commit, annotated version tag and checksum file with the maintainer's OpenPGP key. Push the signed commit and tag. Confirm that GitHub shows the commit as verified.
 6. Create a draft release with the installer, portable ZIP, `SHA256SUMS` and `SHA256SUMS.asc`. Verify the uploaded hashes and publish. Check the download links and the public release page.
 
+## Preview images
+
+Use synthetic files for both Treemap and Tree view. Capture the app at 200% scale and save lossless PNGs for light and dark themes. The current previews use a 1200 × 800 layout rendered at 2400 × 1600 pixels. Capture the application surface before any desktop overlays are added. Check the original images at full size for readable labels, stray pointers and hover effects. Verify the README, website, social preview metadata and release notes all reference the new images.
+
+## Signing
+
 Example signing commands for this release follow. Never place a private key or its passphrase in this repository.
 
 ```powershell

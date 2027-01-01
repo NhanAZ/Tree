@@ -3,16 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Tree — Free disk space analyzer for Windows 10 and 11</title>
+  <title>Tree - Free disk space analyzer for Windows 10 and 11</title>
   <meta name="description" content="Find large files and compare folder sizes in a Windows treemap. Tree is a free, open-source disk usage analyzer with local indexing and an optional portable ZIP.">
   <link rel="canonical" href="https://nhanaz.github.io/Tree/">
   <link rel="icon" type="image/png" href="images/tree.png">
   <link rel="stylesheet" href="style.css">
   <meta name="color-scheme" content="light dark">
-  <meta property="og:title" content="Tree — Disk space analyzer for Windows">
+  <meta property="og:title" content="Tree - Disk space analyzer for Windows">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://nhanaz.github.io/Tree/">
-  <meta property="og:image" content="https://nhanaz.github.io/Tree/images/treemap.jpg">
+  <meta property="og:image" content="https://nhanaz.github.io/Tree/images/treemap.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="2400">
+  <meta property="og:image:height" content="1600">
   <meta property="og:image:alt" content="Tree comparing the sizes of projects, media and backups on a sample drive">
   <meta property="og:description" content="Explore a drive as an interactive treemap. Find the largest files, see folder sizes and follow changes locally.">
   <meta name="twitter:card" content="summary_large_image">
@@ -32,7 +35,7 @@
     "sameAs": "https://github.com/NhanAZ/Tree",
     "license": "https://github.com/NhanAZ/Tree/blob/main/LICENSE",
     "downloadUrl": "https://github.com/NhanAZ/Tree/releases/latest",
-    "screenshot": "https://nhanaz.github.io/Tree/images/treemap.jpg"
+    "screenshot": "https://nhanaz.github.io/Tree/images/treemap.png"
   }
   </script>
 </head>
@@ -65,13 +68,16 @@
       </div>
       <figure id="map">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="images/treemap-dark.jpg">
-          <img src="images/treemap.jpg" width="1162" height="766" alt="The Treemap view sizes rectangles by storage use. Projects occupies the largest rectangle on this sample drive.">
+          <source media="(prefers-color-scheme: dark)" srcset="images/treemap-dark.png">
+          <img src="images/treemap.png" width="2400" height="1600" alt="The Treemap view sizes rectangles by storage use. Projects occupies the largest rectangle on this sample drive.">
         </picture>
         <figcaption>Each rectangle represents a file or folder. Double-click a folder to explore it.</figcaption>
       </figure>
       <figure id="list" hidden>
-        <img src="images/tree-view.jpg" width="1162" height="766" alt="A sample Projects folder expanded to show six subfolders with their sizes and file counts.">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="images/tree-view-dark.png">
+          <img src="images/tree-view.png" width="2400" height="1600" alt="A sample Projects folder expanded to show six subfolders with their sizes and file counts.">
+        </picture>
         <figcaption>Expand folders to compare sizes, item counts and each folder’s share of its parent.</figcaption>
       </figure>
     </section>
