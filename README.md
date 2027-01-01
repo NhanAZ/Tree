@@ -15,8 +15,8 @@
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/treemap-dark.png">
-  <img src="docs/images/treemap.png" alt="Tree shows a sample 113 GB Windows drive as a treemap. Projects leads at 40.64 GB, followed by Media and Backups." width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tree-view-dark.png">
+  <img src="docs/images/tree-view.png" alt="Tree view with Projects expanded, showing folder totals, share of parent, file and folder counts" width="100%">
 </picture>
 
 Tree is a free, open-source disk usage explorer for **Windows 10 and 11 x64**. It runs locally, works without administrator access, and needs no account. The desktop interface is built with Rust and GPUI.
@@ -25,17 +25,17 @@ Tree is a free, open-source disk usage explorer for **Windows 10 and 11 x64**. I
 
 | If you want to… | Start here |
 | --- | --- |
-| See which folders take the most space | Open **Treemap**. Larger rectangles represent more bytes. Double-click a folder to zoom in. |
 | Understand what is inside a folder | Expand it in **Tree view**. Colored bars show each item's share of its parent. |
+| See which folders take the most space | Open **Treemap**. Larger rectangles represent more bytes. Double-click a folder to zoom in. |
 | Find large downloads or backups | Open **Largest files** and type part of a name, such as `.zip`. The list shows up to 100 matches. |
 | Check a file before removing it | Select it and choose **Show in File Explorer**. Deletion requires confirmation. |
 
 <details>
-<summary>See the same sample drive in Tree view</summary>
+<summary>See the same sample drive in Treemap</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tree-view-dark.png">
-  <img src="docs/images/tree-view.png" alt="Tree view with Projects expanded, showing folder totals, share of parent, file and folder counts" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/treemap-dark.png">
+  <img src="docs/images/treemap.png" alt="Tree shows a sample 113 GB Windows drive as a treemap. Projects leads at 40.64 GB, followed by Media and Backups." width="100%">
 </picture>
 
 The screenshots use synthetic files and folders. The circular storage map stays visible as you change views.
