@@ -4,10 +4,15 @@ use watch::Watch;
 
 impl Tree {
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
-        if self.deleting.is_some() || self.restarting {
+        if self.deleting.is_some()
+            || self.confirmation.is_some()
+            || self.restarting
+            || self.refreshing
+            || self.scanning
+        {
             return;
         }
-        if self.scanning || self.error.is_some() {
+        if self.error.is_some() {
             self.start(self.root.clone(), cx);
             return;
         }
@@ -32,8 +37,9 @@ impl Tree {
         let cache_path =
             cache::location(&root).filter(|_| local && self.cache_enabled && self.scanning);
         let mut hint = self.index.capacity_hint();
+        self.tick(cx);
         if self.scanning {
-            self.tick(cx);
+            self.show_progressive_results(cx);
         }
         cx.spawn(async move |this, cx| {
             if let Some(path) = cache_path {
@@ -95,7 +101,7 @@ impl Tree {
                         }
                     }
                     Err(e) if this.cached => {
-                        this.notice = Some(format!("Cached index only. Refresh failed. {e}"))
+                        this.notice = Some(format!("Read-only results. Refresh failed. {e}"))
                     }
                     Err(e) => this.error = Some(format!("{e:#}")),
                 }
@@ -107,7 +113,69 @@ impl Tree {
         cx.notify();
     }
 
+    // Cached results already cover the entire location. Only publish partial
+    // trees while an initial directory walk has no saved result to show.
+    fn show_progressive_results(&self, cx: &mut Context<Self>) {
+        let token = self.progress.clone();
+        cx.spawn(async move |this, cx| {
+            let mut delay = Duration::from_secs(2);
+            let mut shown = 0;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let current = |tree: &Tree| {
+                    Arc::ptr_eq(&tree.progress, &token)
+                        && (tree.scanning || (tree.partial && tree.refreshing))
+                        && !token.cancel.load(Relaxed)
+                };
+                let Ok(Some(active)) =
+                    this.update(cx, |tree, _| current(tree).then_some(tree.active))
+                else {
+                    break;
+                };
+                let count = token.done.load(Relaxed);
+                if !active || count <= shown || token.total.load(Relaxed) != 0 {
+                    continue;
+                }
+                let p = token.clone();
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(async move { p.preview() })
+                    .await;
+                if let Some(index) = snapshot {
+                    let _ = this.update(cx, |tree, cx| {
+                        if current(tree) {
+                            tree.install_index(index, cx);
+                            tree.partial = true;
+                            tree.cached = true;
+                            tree.refreshing = true;
+                            cx.notify();
+                        }
+                    });
+                    shown = count;
+                    delay = Duration::from_secs(12);
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        self.progress.cancel.store(true, Relaxed);
+        self.session.store(true, Relaxed);
+        self.progress = Arc::default();
+        self.elapsed = self.started.elapsed();
+        self.refreshing = false;
+        self.scanning = false;
+        if !self.cached {
+            self.error = Some("Scan cancelled".into());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn save_index(&mut self, cx: &mut Context<Self>) {
+        if self.cached || self.elevated || !self.cache_enabled {
+            return;
+        }
         let Some(path) = cache::location(&self.root) else {
             return;
         };
@@ -136,6 +204,7 @@ impl Tree {
     fn install_index(&mut self, index: Index, cx: &mut Context<Self>) {
         let first = self.scanning;
         self.scanning = false;
+        self.partial = false;
         self.cached = false;
         if first {
             self.index = Arc::new(index);
@@ -163,6 +232,8 @@ impl Tree {
     fn follow(&self, watcher: Watch, session: Arc<AtomicBool>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut full = false;
+            let mut deferred = None;
+            let mut last_update: Option<Instant> = None;
             let mut checkpoint = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -173,7 +244,16 @@ impl Tree {
                     if this.deleting.is_some() || this.confirmation.is_some() {
                         return None;
                     }
-                    let batch = watcher.take();
+                    // Leave notifications queued. Restoring the window can
+                    // shorten an already-running background cooldown.
+                    if this.index.node(0).files > 250_000
+                        && last_update.is_some_and(|at| {
+                            at.elapsed() < Duration::from_secs(if this.active { 3 } else { 15 })
+                        })
+                    {
+                        return None;
+                    }
+                    let batch = deferred.take().unwrap_or_else(|| watcher.take());
                     if batch.stopped {
                         this.watching = false;
                         this.notice = Some("Live updates stopped. Press F5 to reconnect.".into());
@@ -191,17 +271,17 @@ impl Tree {
                 let Some((index, changes, progress)) = state else {
                     continue;
                 };
-                let big = index.node(0).files > 250_000;
                 let rebuild = full || changes.overflow;
                 let token = progress.clone();
-                let result = cx
+                let (result, changes) = cx
                     .background_executor()
                     .spawn(async move {
-                        if rebuild {
+                        let result = if rebuild {
                             scan::scan(index.root.clone(), &progress).map(Some)
                         } else {
                             index.refresh(&changes.paths, &changes.replaced, &progress)
-                        }
+                        };
+                        (result, changes)
                     })
                     .await;
                 if session.load(Relaxed) {
@@ -212,7 +292,10 @@ impl Tree {
                         || this.deleting.is_some()
                         || this.confirmation.is_some()
                     {
-                        return true;
+                        // Don't replace the index behind a deletion dialog.
+                        // Retry the same paths against the next stable index.
+                        deferred = Some(changes);
+                        return rebuild;
                     }
                     match result {
                         Ok(Some(index)) => {
@@ -239,11 +322,7 @@ impl Tree {
                     return;
                 };
                 full = again;
-                if big {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(14))
-                        .await;
-                }
+                last_update = Some(Instant::now());
             }
         })
         .detach();

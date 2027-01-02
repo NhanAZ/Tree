@@ -13,7 +13,7 @@ use std::{
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
@@ -27,6 +27,24 @@ pub struct Progress {
     pub cancel: AtomicBool,
     pub done: AtomicU64,
     pub total: AtomicU64,
+    building: Mutex<Weak<Mutex<Index>>>,
+}
+
+impl Progress {
+    // Clone at a directory boundary, then release the writer before computing
+    // totals and search order. Only called on a background thread.
+    pub fn preview(&self) -> Option<Index> {
+        let tree = self.building.lock().unwrap().upgrade()?;
+        let mut snapshot = {
+            let index = tree.lock().unwrap();
+            if self.cancel.load(Relaxed) || index.capacity_hint().0 == 0 {
+                return None;
+            }
+            index.clone()
+        };
+        snapshot.finish();
+        Some(snapshot)
+    }
 }
 
 pub fn drives() -> Vec<String> {
@@ -161,12 +179,25 @@ pub fn reparse(meta: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn walk(root: PathBuf, progress: &Progress, hint: (usize, usize)) -> Result<Index> {
+    // Blocking directory reads must not starve search or preview sorting on
+    // Rayon's global pool, especially on a cold drive.
+    static READERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(16))
+            .thread_name(|i| format!("Tree directory {i}"))
+            .build()
+            .expect("directory workers")
+    });
     let entries = fs::read_dir(&root)?;
     let mut index = Index::new(root);
     index.reserve_snapshot(hint);
-    let tree = Mutex::new(index);
-    rayon::scope(|scope| visit(scope, &tree, entries, 0, progress));
-    Ok(tree.into_inner().unwrap())
+    let tree = Arc::new(Mutex::new(index));
+    *progress.building.lock().unwrap() = Arc::downgrade(&tree);
+    READERS.scope(|scope| visit(scope, &tree, entries, 0, progress));
+    // A preview may still hold the Arc. Take the final index without waiting
+    // for its independent sort or leaving a partial result in Progress.
+    let built = std::mem::take(&mut *tree.lock().unwrap());
+    Ok(built)
 }
 
 fn visit<'s>(
@@ -273,6 +304,29 @@ mod tests {
 }
 
 #[test]
+fn previews_are_isolated_and_cancellable() {
+    let p = Progress::default();
+    let building = Arc::new(Mutex::new(Index::new(PathBuf::from(r"T:\"))));
+    *p.building.lock().unwrap() = Arc::downgrade(&building);
+    assert!(p.preview().is_none());
+    let folder = building.lock().unwrap().add(0, "folder", true, 0);
+    building.lock().unwrap().add(folder, "first", false, 13);
+    let first = p.preview().unwrap();
+    building.lock().unwrap().add(folder, "second", false, 17);
+    let second = p.preview().unwrap();
+    assert_eq!(first.node(0).bytes, 13);
+    assert!(first.search("second", &p.cancel).is_empty());
+    assert_eq!(second.node(0).bytes, 30);
+    assert_eq!(second.node(0).files, 2);
+    assert_eq!(second.children(folder), &[3, 2]);
+    assert_eq!(building.lock().unwrap().node(0).bytes, 0);
+    p.cancel.store(true, Relaxed);
+    assert!(p.preview().is_none());
+    drop(building);
+    assert!(p.building.lock().unwrap().upgrade().is_none());
+}
+
+#[test]
 #[ignore = "read-only scan of TREE_BENCH_ROOT with search timings"]
 fn measure_scan() -> Result<()> {
     use std::time::Instant;
@@ -287,6 +341,20 @@ fn measure_scan() -> Result<()> {
         eprintln!("MFT read and tree assembly: {:?}", start.elapsed());
         tree.finish();
         tree
+    } else if std::env::var_os("TREE_BENCH_PREVIEW").is_some() {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| scan(root, &p));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let preview = p.preview();
+            if let Some(snapshot) = &preview {
+                eprintln!(
+                    "Searchable preview: {} entries in {:?}",
+                    snapshot.capacity_hint().0,
+                    start.elapsed()
+                );
+            }
+            worker.join().unwrap()
+        })?
     } else {
         scan(root, &p)?
     };

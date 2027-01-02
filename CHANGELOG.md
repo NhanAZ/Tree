@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Browse and search partial results while a long directory scan runs. Stop a refresh without losing the read-only view.
+- Sort folder contents in parallel and reduce random memory access when ranking large indexes.
+- Refresh large indexes more often while the window is active.
+- Save an updated snapshot after deleting items so the next launch can reuse the index.
+
 ## [0.1.0](https://github.com/NhanAZ/Tree/releases/tag/v0.1.0) · 2027-01-01
 
 First public release for Windows 10 and 11 x64.

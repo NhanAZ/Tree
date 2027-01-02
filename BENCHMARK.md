@@ -1,6 +1,20 @@
 # Tree on a live Windows NTFS drive
 
-## Saved index and background refresh
+## First results and snapshot reload in 0.1.1
+
+Three pairs of release-mode runs alternated between 0.1.0 and the 0.1.1 candidate on the same live system drive. Each regular-user directory scan covered approximately 2.53 million files and 423,000 directories, with 287 entries skipped. Both versions used 12 reader threads. Windows filesystem caches were warm. The candidate requested a partial, searchable tree two seconds into each scan.
+
+| Run | 0.1.0 full scan | 0.1.1 first results | Entries in first results | 0.1.1 full scan | 0.1.0 reload | 0.1.1 reload |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 7.64 s | 2.07 s | 1,273,042 | 7.51 s | 583 ms | 402 ms |
+| 2 | 7.48 s | 2.08 s | 1,282,146 | 7.58 s | 544 ms | 416 ms |
+| 3 | 8.05 s | 2.07 s | 1,059,659 | 7.77 s | 543 ms | 421 ms |
+
+Median snapshot reload time fell by about 23%. Reload includes reading a temporary snapshot, checking its integrity and root identity, rebuilding totals and sorting. The full-scan medians were 7.64 and 7.58 seconds, within run-to-run variation. The main benefit on a first scan is earlier access to incomplete results. An earlier run of 0.1.0 on this drive took 30.75 seconds before repeated testing. No controlled cold boot was performed.
+
+These are scanner timings. They exclude application startup, rendering and the live watcher. The test measures the first preview and full completion from the same start. Reload is timed separately. Use the [benchmark instructions](CONTRIBUTING.md) with `TREE_BENCH_PREVIEW=1` to repeat the candidate measurements.
+
+## Saved index and background refresh in 0.1.0
 
 A release build ran twice as a regular user on the same live system drive. The application used an isolated empty cache folder for the first launch. The process was closed completely before the second launch. Both scans used directory enumeration with live updates enabled. The scan included about 2.51 million files and 413,000 directories, with 285 skipped entries.
 

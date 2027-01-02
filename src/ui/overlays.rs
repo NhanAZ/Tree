@@ -140,11 +140,7 @@ impl Tree {
                         button("stop-scan", "Cancel scan", c.secondary)
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.progress.cancel.store(true, Relaxed);
-                                this.progress = Arc::default();
-                                this.scanning = false;
-                                this.error = Some("Scan cancelled".into());
-                                cx.notify();
+                                this.cancel_scan(cx);
                             })),
                     )
                 },
@@ -206,7 +202,12 @@ impl Tree {
                     self.session.store(true, Relaxed);
                     self.watching = false;
                 } else if on && !self.watching {
-                    self.start(self.root.clone(), cx);
+                    // The watcher must be attached before enumeration starts.
+                    if self.refreshing || self.scanning {
+                        self.start(self.root.clone(), cx);
+                    } else {
+                        self.rescan(cx);
+                    }
                 }
             }
             "Tray" => {
@@ -243,7 +244,7 @@ impl Tree {
             .child(separator(c))
             .when(!self.elevated, |s|s
                 .children([
-                    ("Cache","Save index locally", self.cache_enabled,"Preview the last scan. Turning this off clears saved indexes."),
+                    ("Cache","Save index locally", self.cache_enabled,"Open the saved index while Tree checks for changes. Turn off to clear saved indexes."),
                     ("Live","Live updates",self.live,"Follow changes on fixed drives while Tree is running."),
                     ("Tray","Close to system tray",self.tray,"Keep Tree in memory. Right-click the tray icon to exit."),
                     ("Startup","Start with Windows",self.startup,"Start in the tray at sign-in. This also enables close to tray."),

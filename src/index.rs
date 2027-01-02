@@ -9,7 +9,7 @@ use std::{
 
 pub type Id = u32;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Node {
     pub bytes: u64,
     pub files: u32,
@@ -22,7 +22,7 @@ pub struct Node {
     pub dir: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Index {
     pub root: PathBuf,
     nodes: Vec<Node>,
@@ -125,18 +125,56 @@ impl Index {
         (self.order, self.ranked) = rayon::join(
             || {
                 let mut order: Vec<_> = (0..self.nodes.len() as Id).collect();
-                for n in self.nodes.iter().filter(|n| n.count > 1) {
-                    order[n.first as usize..(n.first + n.count) as usize]
-                        .sort_unstable_by(|&a, &b| self.compare(a, b));
-                }
+                self.sort_children(&mut order[1..]);
                 order
             },
             || {
-                let mut ranked: Vec<_> = (1..self.nodes.len() as Id).collect();
-                ranked.par_sort_unstable_by_key(|&id| self.rank_key(id));
+                // Sort contiguous keys instead of repeatedly chasing IDs
+                // across the full node arena. The largest bucket includes
+                // all sizes that need more than 32 bits.
+                let mut keys: Vec<_> = (1..self.nodes.len() as Id)
+                    .map(|id| {
+                        let size = self.node(id).bytes.min(u32::MAX as u64);
+                        ((u32::MAX as u64 - size) << 32) | id as u64
+                    })
+                    .collect();
+                keys.par_sort_unstable();
+                let large = keys.partition_point(|&key| key <= u32::MAX as u64);
+                let mut ranked: Vec<Id> = keys.into_iter().map(|key| key as Id).collect();
+                ranked[..large].par_sort_unstable_by_key(|&id| self.rank_key(id));
                 ranked
             },
         );
+    }
+
+    // Each sibling group occupies one contiguous, unsorted ID range.
+    // Split only at group boundaries so workers have disjoint outputs.
+    fn sort_children(&self, mut ids: &mut [Id]) {
+        if ids.len() >= 32_768 {
+            let mid = ids[ids.len() / 2];
+            let group = self.node(self.node(mid).parent);
+            let split = if group.first == ids[0] {
+                group.first + group.count
+            } else {
+                group.first
+            };
+            let cut = (split - ids[0]) as usize;
+            if cut < ids.len() {
+                let (left, right) = ids.split_at_mut(cut);
+                rayon::join(|| self.sort_children(left), || self.sort_children(right));
+                return;
+            }
+        }
+        while let Some(&id) = ids.first() {
+            let count = self.node(self.node(id).parent).count as usize;
+            let (group, rest) = ids.split_at_mut(count);
+            if count >= 32_768 {
+                group.par_sort_unstable_by(|&a, &b| self.compare(a, b));
+            } else {
+                group.sort_unstable_by(|&a, &b| self.compare(a, b));
+            }
+            ids = rest;
+        }
     }
 
     fn rank_key(&self, id: Id) -> (std::cmp::Reverse<u64>, Id) {
@@ -288,6 +326,36 @@ pub fn count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_orders_match_full_width_reference() {
+        let mut tree = Index::new("T:\\".into());
+        let folders: Vec<_> = (0..1500)
+            .map(|i| tree.add(0, &format!("folder{i}"), true, 0))
+            .collect();
+        for &parent in folders.iter().rev() {
+            let count = if parent == 600 { 40_000 } else { 31 };
+            for i in 0..count {
+                let size = match i % 7 {
+                    0 => u32::MAX as u64,
+                    1 => u32::MAX as u64 + 1,
+                    2 => 1 << 36,
+                    _ => i % 13,
+                };
+                tree.add(parent, &format!("{i}"), false, size);
+            }
+        }
+        tree.finish();
+        let mut expected: Vec<_> = (1..tree.next_id()).collect();
+        expected.sort_unstable_by_key(|&id| tree.rank_key(id));
+        assert_eq!(tree.ranked, expected);
+        for parent in std::iter::once(0).chain(folders) {
+            let node = tree.node(parent);
+            let mut group: Vec<_> = (node.first..node.first + node.count).collect();
+            group.sort_unstable_by(|&a, &b| tree.compare(a, b));
+            assert_eq!(tree.children(parent), group);
+        }
+    }
 
     #[test]
     fn largest_files_limits_after_filtering_and_respects_cancellation() {

@@ -27,7 +27,7 @@ $env:TREE_BENCH_ROOT = "C:\Projects"
 cargo test --release --locked measure_scan -- --ignored --nocapture
 ```
 
-For a strict MFT benchmark use an elevated developer session, a whole NTFS drive and `$env:TREE_BENCH_MFT = "1"`. See [measurement notes](BENCHMARK.md). Regenerate the Windows icon after changing Tree Palm with `cargo run --release --locked --example icon`.
+Set `$env:TREE_BENCH_PREVIEW = "1"` before running `measure_scan` to time the first partial directory result on a large drive. For a strict MFT benchmark use an elevated developer session, a whole NTFS drive and `$env:TREE_BENCH_MFT = "1"`. See [measurement notes](BENCHMARK.md). Regenerate the Windows icon after changing Tree Palm with `cargo run --release --locked --example icon`.
 
 ## Pull requests
 

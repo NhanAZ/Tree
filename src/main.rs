@@ -48,6 +48,7 @@ struct Tree {
     theme: theme::Theme,
     colors: &'static theme::Colors,
     elevated: bool,
+    active: bool,
     restarting: bool,
     focus: FocusHandle,
     input: Entity<input::TextInput>,
@@ -72,6 +73,7 @@ struct Tree {
     confirmation: Option<Mode>,
     progress: Arc<Progress>,
     scanning: bool,
+    partial: bool,
     cached: bool,
     refreshing: bool,
     watching: bool,
@@ -96,6 +98,10 @@ impl Tree {
         let input = cx.new(|cx| input::new(cx, colors));
         cx.observe_window_appearance(window, |this, window, cx| {
             this.apply_colors(window, cx);
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, _| {
+            this.active = window.is_window_active();
         })
         .detach();
         cx.observe(&input, |this, field, cx| {
@@ -136,6 +142,7 @@ impl Tree {
             theme,
             colors,
             elevated,
+            active: !background,
             tray,
             startup: tray::startup(),
             restarting: false,
@@ -162,6 +169,7 @@ impl Tree {
             confirmation: None,
             progress: Arc::default(),
             scanning: false,
+            partial: false,
             cached: false,
             refreshing: false,
             watching: false,
@@ -208,6 +216,7 @@ impl Tree {
         self.rows.clear();
         self.index = Arc::default();
         self.root = root.clone();
+        self.partial = false;
         self.scanning = true;
         self.started = Instant::now();
         self.scroll = UniformListScrollHandle::new();
@@ -219,18 +228,22 @@ impl Tree {
     fn tick(&self, cx: &mut Context<Self>) {
         let token = self.progress.clone();
         cx.spawn(async move |this, cx| {
+            let mut interval = Duration::from_millis(65);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(65))
-                    .await;
+                cx.background_executor().timer(interval).await;
                 if !this
                     .update(cx, |this, cx| {
                         if !Arc::ptr_eq(&this.progress, &token)
-                            || (!this.scanning && this.deleting.is_none())
+                            || (!this.scanning && !this.refreshing && this.deleting.is_none())
                         {
                             return false;
                         }
-                        cx.notify();
+                        if this.refreshing {
+                            interval = Duration::from_millis(500);
+                        }
+                        if this.active || this.deleting.is_some() {
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false)
@@ -479,9 +492,12 @@ impl Tree {
                     this.hovered = None;
                     this.open.retain(|&item| !index.name(item).is_empty());
                     this.search(cx);
+                    if !this.elevated && this.cache_enabled && scan::fixed(&this.root) {
+                        this.save_index(cx);
+                    }
                     cx.notify();
                 } else {
-                    this.start(this.root.clone(), cx);
+                    this.rescan(cx);
                 }
             });
         })

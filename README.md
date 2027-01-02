@@ -58,13 +58,13 @@ To inspect one folder from PowerShell, use the explicit path to the executable. 
 
 ### Does Tree scan the whole drive every time?
 
-After a full exit, Tree can display a saved index while it scans for changes in the background. Deletion stays disabled until verification succeeds. With **Close to system tray** enabled, reopening Tree restores the running window and its index.
+With **Close to system tray** enabled, reopening Tree restores the running window and its index. After a full exit, Tree can display a saved index while it checks the entire location in the background. If no snapshot is available, you can start browsing partial results during a long directory scan. Deletion stays disabled until verification succeeds.
 
-On one test system with 2.92 million entries, the initial directory scan took 11.44 seconds. The next launch loaded a searchable snapshot in 0.61 seconds and finished verification at 8.30 seconds. These are in-app measurements on a warm filesystem. [Read the benchmark and limitations](BENCHMARK.md).
+On a test drive with 2.95 million entries, the scanner returned partial results in 2.07 seconds and finished in 7.58 seconds. Loading a saved snapshot took 0.42 seconds. These are medians from three runs with warm filesystem caches, excluding app startup. [Read the benchmark and limitations](BENCHMARK.md).
 
 ### Does Tree track changes in real time?
 
-On fixed drives in a regular user session, Tree batches Windows file notifications. Large scans wait about 15 seconds between batches. Missed changes may require a refresh. **Start with Windows** and **Close to system tray** are optional and off by default.
+On fixed drives in a regular user session, Tree batches Windows file notifications. Above 250,000 files it waits about 3 seconds between batches in the active window and 15 seconds in the background. Missed changes may require a refresh. **Start with Windows** and **Close to system tray** are optional and off by default.
 
 ### Where does Tree store my data?
 

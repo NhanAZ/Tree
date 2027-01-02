@@ -71,7 +71,8 @@ fn identity(root: &Path) -> Result<[u8; 12]> {
 
 fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<()> {
     let root = index.root.as_os_str().as_encoded_bytes();
-    let n = index.nodes.len() - 1;
+    let totals = index.node(0);
+    let n = totals.files as usize + totals.folders as usize;
     ensure!(
         !index.mft && n <= MAX_ENTRIES && n * 14 + index.names.len() + root.len() + 40 <= LIMIT,
         "Snapshot too large or privileged"
@@ -85,9 +86,22 @@ fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<
     data.extend(root);
     data.extend(index.skipped.to_le_bytes());
     data.extend((n as u32).to_le_bytes());
-    for node in &index.nodes[1..] {
-        ensure!(node.len > 0, "Detached record");
-        data.extend((node.parent | ((node.dir as u32) << 31)).to_le_bytes());
+    // Deletion leaves holes to preserve UI IDs. Omit them on disk and
+    // translate surviving parents to the compact numbering used by decode.
+    let mut remap = (index.nodes.len() != n + 1).then(|| vec![0u32; index.nodes.len()]);
+    let mut written = 0u32;
+    for (id, node) in index.nodes.iter().enumerate().skip(1) {
+        if node.len == 0 {
+            continue;
+        }
+        written += 1;
+        let parent = if let Some(ids) = &mut remap {
+            ids[id] = written;
+            ids[node.parent as usize]
+        } else {
+            node.parent
+        };
+        data.extend((parent | ((node.dir as u32) << 31)).to_le_bytes());
         data.extend(node.bytes.to_le_bytes());
         data.extend(node.len.to_le_bytes());
         data.extend(&index.names.as_bytes()[node.start..node.start + node.len as usize]);
@@ -98,6 +112,7 @@ fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<
             data.clear();
         }
     }
+    ensure!(written as usize == n, "Incomplete index");
     crc.update(&data);
     data.extend(crc.finalize().to_le_bytes());
     output.write_all(&data)?;
@@ -182,6 +197,28 @@ pub fn save(index: &Index, path: &Path, cancel: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deleted_subtrees_are_absent_after_relaunch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let flag = AtomicBool::new(false);
+        let mut tree = Index::new(tmp.path().into());
+        let removed = tree.add(0, "removed", true, 0);
+        let kept = tree.add(0, "keep", true, 0);
+        tree.add(removed, "private.txt", false, 30);
+        let child = tree.add(kept, "nested", true, 0);
+        tree.add(child, "visible", false, 10);
+        tree.finish();
+        tree.detach(removed);
+        let mut bytes = vec![];
+        encode(&tree, &mut bytes, &flag)?;
+        assert!(!bytes.windows(11).any(|chunk| chunk == b"private.txt"));
+        let copy = decode(tmp.path(), &bytes, &flag)?;
+        assert_eq!(copy.node(0).bytes, 10);
+        assert_eq!(copy.node(0).folders, 2);
+        assert_eq!(copy.path(3), tmp.path().join("keep/nested/visible"));
+        assert!(copy.search("removed", &flag).is_empty());
+        Ok(())
+    }
     #[test]
     fn cancelled_replace_keeps_the_last_complete_snapshot() -> Result<()> {
         let tmp = tempfile::tempdir()?;

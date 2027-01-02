@@ -216,7 +216,7 @@ impl Tree {
                     .when(self.scanning || self.error.is_some(), |s| {
                         s.child(self.search_field(false, window, cx).w(relative(0.46)))
                     })
-                    .when(!self.scanning, |s| {
+                    .when(!self.scanning && !self.refreshing, |s| {
                         s.child(tool("rescan", "refresh-cw", "Rescan  ·  F5").on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.notice = None;
@@ -412,7 +412,11 @@ impl Tree {
                             15.,
                             c.good,
                         ))
-                        .child(if self.refreshing {
+                        .child(if self.partial && self.refreshing {
+                            "Partial results · Scanning…"
+                        } else if self.partial {
+                            "Partial results · Read only"
+                        } else if self.refreshing {
                             "Cached · Refreshing…"
                         } else if self.cached {
                             "Cached · Offline"
@@ -423,18 +427,38 @@ impl Tree {
                         }),
                 )
                 .child(div().w(px(1.)).h(px(13.)).bg(rgb(c.outline)))
-                .child(if self.index.mft {
-                    "NTFS · MFT"
+                .child(if self.refreshing {
+                    format!("{} items checked", count(self.progress.done.load(Relaxed)))
+                } else if self.index.mft {
+                    "NTFS · MFT".to_string()
                 } else {
-                    "Directory scan"
+                    "Directory scan".to_string()
                 })
                 .child(
                     line()
                         .gap(px(5.))
                         .child(icon("clock-3", 13., c.muted))
-                        .child(format!("{:.2} s", self.elapsed.as_secs_f32())),
+                        .child(format!(
+                            "{:.2} s",
+                            if self.refreshing {
+                                self.started.elapsed()
+                            } else {
+                                self.elapsed
+                            }
+                            .as_secs_f32()
+                        )),
                 )
-                .when(self.index.skipped > 0, |s| {
+                .when(self.refreshing, |s| {
+                    s.child(
+                        tool(
+                            "stop-refresh",
+                            "circle-stop",
+                            "Stop scan and keep read-only results",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
+                    )
+                })
+                .when(!self.refreshing && self.index.skipped > 0, |s| {
                     s.child(format!("{} skipped", count(self.index.skipped)))
                 })
             })
@@ -453,7 +477,7 @@ impl Tree {
                     .child("Administrator")
             })
             .when(
-                !self.elevated && scan::is_drive(&self.root) && !self.index.mft,
+                !self.elevated && scan::is_drive(&self.root) && !self.index.mft && !self.refreshing,
                 |s| {
                     s.child(
                         line()
