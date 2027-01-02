@@ -379,11 +379,7 @@ impl Tree {
                             .child(div().flex_1())
                             .when(path == self.root, |s| s.child(icon("check", 16., c.accent)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.clear(cx);
-                                this.directory_only = false;
-                                this.view = ViewMode::Tree;
-                                this.notice = None;
-                                this.start(path.clone(), cx);
+                                this.choose_location(path.clone(), cx);
                             }))
                     })),
             )

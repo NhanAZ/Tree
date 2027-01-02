@@ -271,7 +271,9 @@ fn read_mft<S: ReadAt>(root: &Path, mft: &Mft<S>, progress: &Progress) -> Result
                 continue;
             }
             tree.reserve_batch(1, name.len())?;
-            let child = tree.add(parent, name, entry.is_directory(), entry.size);
+            // The MFT projection exposes the record number without the sequence.
+            let child =
+                tree.add_with_ref(parent, name, entry.is_directory(), entry.size, entry.record);
             if entry.is_directory()
                 && let Some(next) = usage.index.directory(entry.record)
             {
@@ -410,6 +412,9 @@ fn drain<'s>(
             }
         };
         let mut index = tree.lock().unwrap();
+        if progress.cancel.load(Relaxed) || progress.limited.load(Relaxed) {
+            return;
+        }
         let (n, _) = index.capacity_hint();
         if (n / 16384 != (n + batch.items.len()) / 16384 && !headroom(192 << 20))
             || index
@@ -701,4 +706,59 @@ fn large_mft_in_memory() -> Result<()> {
         .sum::<u64>();
     assert_eq!(tree.node(0).bytes, expected);
     Ok(())
+}
+
+#[test]
+#[ignore = "uses only a GitHub hosted Windows runner's separate temporary volume"]
+fn hosted_ntfs_volume() -> Result<()> {
+    use std::env;
+    ensure!(
+        env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+            && crate::admin::elevated(),
+        "Requires an elevated disposable CI runner"
+    );
+    let scratch = PathBuf::from(env::var_os("RUNNER_TEMP").unwrap());
+    let root = scratch.ancestors().last().unwrap();
+    ensure!(
+        is_drive(root)
+            && !root
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&format!("{}\\", env::var("SystemDrive")?)),
+        "Requires a separate runner volume"
+    );
+    let tmp = tempfile::tempdir_in(&scratch)?;
+    let sample = tmp.path().join("tree-ntfs-test-sample.bin");
+    fs::write(&sample, [42; 4097])?;
+    let p = Progress::default();
+    let started = std::time::Instant::now();
+    let tree = scan(root.to_owned(), &p)?;
+    ensure!(tree.mft, "MFT scan expected");
+    let frn = entries::handle_ref(&fs::File::open(&sample)?)? & 0x0000_ffff_ffff_ffff;
+    let hits = tree.search("tree-ntfs-test-sample.bin", &p.cancel);
+    ensure!(
+        hits.iter()
+            .any(|&id| tree.node(id).bytes == 4097 && tree.node(id).frn == frn),
+        "Sample missing from MFT"
+    );
+    eprintln!(
+        "Indexed {} records in {:?}, private bytes {:?}",
+        p.total.load(Relaxed),
+        started.elapsed(),
+        private_usage()
+    );
+    drop(tree);
+    let p = Progress::default();
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| raw_volume(root, &p));
+        while !scan.is_finished() && p.total.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        p.cancel.store(true, Relaxed);
+        ensure!(
+            scan.join().unwrap().is_err() && p.total.load(Relaxed) > 0,
+            "Expected cancellation after volume setup"
+        );
+        Ok(())
+    })
 }

@@ -173,6 +173,7 @@ impl Index {
     }
 
     // Each directory is appended as one contiguous batch. Parents always precede children.
+    #[cfg(test)]
     pub fn add(&mut self, parent: Id, name: &str, dir: bool, bytes: u64) -> Id {
         self.add_with_ref(parent, name, dir, bytes, 0)
     }
@@ -343,7 +344,9 @@ impl Index {
         let mut checked = 0usize;
         while let Some(&id) = ids.first() {
             checked += 1;
-            if checked.is_multiple_of(64) && cancel.load(Relaxed) {
+            if (checked == 1 || checked.is_multiple_of(64) || ids.len() >= 32_768)
+                && cancel.load(Relaxed)
+            {
                 return;
             }
             let count = self.node(self.node(id).parent).count as usize;
@@ -475,7 +478,8 @@ impl Index {
                 .copied()
                 .filter(|&id| {
                     let n = self.node(id);
-                    !n.dir
+                    !cancel.load(Relaxed)
+                        && !n.dir
                         && n.len != 0
                         && matcher.matches(&self.names[n.start..n.start + n.len as usize], n.ascii)
                 })
@@ -508,7 +512,7 @@ impl Index {
             return Ok(vec![]);
         }
         let raw_swar = matcher.ascii && !self.unicode_fold;
-        // Probe the first 32k nodes to gauge hit density. For typical queries
+        // Probe the first 8k nodes to gauge hit density. For typical queries
         // (< 25% match rate), sequential scan + sorting packed u64 keys is far
         // faster and still bounded; for dense queries, stream self.ranked directly.
         const PROBE: usize = 8_192;
@@ -572,7 +576,7 @@ impl Index {
                     .with_min_len(4096)
                     .filter_map(|id| {
                         let n = &self.nodes[id];
-                        if n.len == 0 {
+                        if cancel.load(Relaxed) || n.len == 0 {
                             return None;
                         }
                         let name = &self.names[n.start..n.start + n.len as usize];
@@ -592,7 +596,6 @@ impl Index {
                 }
                 flat
             };
-            let _ = chunk_large;
             if cancel.load(Relaxed) {
                 return Ok(Vec::new());
             }
@@ -614,6 +617,9 @@ impl Index {
             keys.par_sort_unstable();
         } else {
             keys.sort_unstable();
+        }
+        if cancel.load(Relaxed) {
+            return Ok(Vec::new());
         }
         let mut rows = Vec::new();
         if keys.len() >= 131_072 {
@@ -652,7 +658,7 @@ impl Index {
         let hay = &self.names.as_bytes()[base..end];
         let nb = matcher.needle.as_bytes();
         let m = nb.len();
-        if hay.len() < m {
+        if m > u16::MAX as usize || hay.len() < m {
             return;
         }
         let limit = hay.len() - m + 1;
@@ -664,24 +670,29 @@ impl Index {
             if checks.is_multiple_of(4096) && cancel.load(Relaxed) {
                 return;
             }
+            // Don't compare across filename boundaries. In particular, a
+            // long pasted query must not scan the concatenated arena at every byte.
+            let abs = base + hit;
+            while node_cursor + 1 < slice.len() && slice[node_cursor + 1].start <= abs {
+                node_cursor += 1;
+            }
+            let n = &slice[node_cursor];
+            let node_end = n.start + n.len as usize;
+            if abs + m > node_end {
+                pos = slice
+                    .get(node_cursor + 1)
+                    .map_or(limit, |next| next.start - base);
+                continue;
+            }
             if matcher.verify_at(hay, hit) {
-                let abs = base + hit;
-                let step = slice[node_cursor..].partition_point(|n| n.start <= abs);
-                if step > 0 {
-                    node_cursor += step - 1;
-                    let n = &slice[node_cursor];
-                    let node_end = n.start + n.len as usize;
-                    if abs + m <= node_end {
-                        let bytes = n.bytes;
-                        *large |= bytes > u32::MAX as u64;
-                        out.push(
-                            ((u32::MAX as u64 - bytes.min(u32::MAX as u64)) << 32)
-                                | (lo + node_cursor) as u64,
-                        );
-                        pos = node_end - base;
-                        continue;
-                    }
-                }
+                let bytes = n.bytes;
+                *large |= bytes > u32::MAX as u64;
+                out.push(
+                    ((u32::MAX as u64 - bytes.min(u32::MAX as u64)) << 32)
+                        | (lo + node_cursor) as u64,
+                );
+                pos = node_end - base;
+                continue;
             }
             pos = hit + 1;
         }
@@ -700,7 +711,8 @@ impl Index {
                 .copied()
                 .filter(|&id| {
                     let n = self.node(id);
-                    n.len != 0
+                    !cancel.load(Relaxed)
+                        && n.len != 0
                         && matcher.matches(&self.names[n.start..n.start + n.len as usize], n.ascii)
                 })
                 .collect();
@@ -1081,4 +1093,53 @@ fn stress_index_three_million() -> Result<()> {
         crate::scan::private_usage().unwrap()
     );
     Ok(())
+}
+
+#[test]
+fn name_search_matches_reference_after_detach() {
+    let cancel = AtomicBool::new(false);
+    for fold in [false, true] {
+        let mut tree = Index::new("T:/".into());
+        for i in 0..35_000 {
+            let part = if fold && i % 7 == 0 {
+                "Kelvin"
+            } else if i % 17 == 0 {
+                "Ảnh"
+            } else {
+                "abA"
+            };
+            tree.add(
+                0,
+                &format!("{part}{i:05}a"),
+                false,
+                (i as u64 % 41) * 1_000_000_000,
+            );
+        }
+        tree.finish();
+        for id in [1, 8192, 16385, 35000] {
+            tree.detach(id);
+        }
+        for query in [
+            "aa",
+            "a",
+            "ẢNH",
+            "01",
+            "ke",
+            "aabA",
+            "a".repeat(1000).as_str(),
+        ] {
+            let lower = query.to_lowercase();
+            let expected: Vec<_> = tree
+                .ranked
+                .iter()
+                .copied()
+                .filter(|&id| tree.name(id).to_lowercase().contains(&lower))
+                .collect();
+            assert_eq!(tree.try_search(query, &cancel).unwrap(), expected);
+            assert_eq!(
+                tree.largest_files(query, &cancel),
+                &expected[..expected.len().min(100)]
+            );
+        }
+    }
 }

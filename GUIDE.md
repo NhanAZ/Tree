@@ -71,7 +71,7 @@ Hard links count once per name. Compressed and sparse files show logical length.
 
 ## Deletion
 
-Both modes require confirmation. The scan root cannot be selected for deletion. If the operation is incomplete or Tree cannot update the index safely, the view becomes read-only. Press **F5** when you are ready to rescan.
+Both modes require confirmation. When an indexed file identifier is available, Tree compares it with the current item before deletion. A direct MFT scan can check the record number only. Review the selected path before confirming. The scan root cannot be selected for deletion. If the operation is incomplete or Tree cannot update the index safely, the view becomes read-only. Press **F5** when you are ready to rescan.
 
 - **Recycle Bin** delegates the selected item to Windows Shell on a separate thread. A folder moves with all its current contents, including any skipped or newly added files. Windows may ask for confirmation if recycling is unavailable.
 - **Permanent deletion** uses Rayon workers to remove indexed files and then empty directories. Stop interrupts pending work. Files already removed cannot be restored by Tree. A changed size, a link, an inaccessible file, or a folder that is still nonempty can leave a partial result.

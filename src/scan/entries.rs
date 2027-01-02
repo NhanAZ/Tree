@@ -51,7 +51,7 @@ pub fn file_size(path: &Path, frn: u64) -> io::Result<u64> {
     Ok(meta.len())
 }
 
-fn handle_ref(file: &fs::File) -> io::Result<u64> {
+pub(crate) fn handle_ref(file: &fs::File) -> io::Result<u64> {
     let mut info = win::BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the directory handle and output live through this synchronous call.
     if unsafe { win::GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -60,22 +60,45 @@ fn handle_ref(file: &fs::File) -> io::Result<u64> {
     Ok(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
 }
 
-// Count owned names as well as the entry table. A count limit alone
-// permits hundreds of MiB of long UTF-8 names per reader.
-fn budget(names: &mut usize, extra: usize, count: usize) -> io::Result<()> {
-    *names += extra;
-    if *names + count.next_power_of_two() * size_of::<Entry>() > 64 << 20 {
-        return Err(io::Error::new(io::ErrorKind::OutOfMemory, LIMIT));
+pub(crate) const DIRECTORY_BYTES: usize = 64 << 20;
+
+impl Entries {
+    // Check allocated capacities, including the unused tail of the name arena.
+    fn reserve_entry(&mut self, extra: usize) -> io::Result<()> {
+        let oom = || io::Error::new(io::ErrorKind::OutOfMemory, LIMIT);
+        if self.items.len() == self.items.capacity() {
+            let count = self.items.len().max(4);
+            if self.names.capacity() + (self.items.len() + count) * size_of::<Entry>()
+                > DIRECTORY_BYTES
+            {
+                return Err(oom());
+            }
+            self.items.try_reserve_exact(count).map_err(|_| oom())?;
+        }
+        let max = DIRECTORY_BYTES.saturating_sub(self.items.capacity() * size_of::<Entry>());
+        if extra > max.saturating_sub(self.names.len()) {
+            return Err(oom());
+        }
+        if extra > self.names.capacity() - self.names.len() {
+            let target = self
+                .names
+                .capacity()
+                .saturating_mul(2)
+                .max(32)
+                .max(self.names.len() + extra)
+                .min(max);
+            self.names
+                .try_reserve_exact(target - self.names.len())
+                .map_err(|_| oom())?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn push_utf16_name(
     units: &[u16],
     scratch: &mut String,
-    names: &mut String,
-    names_bytes: &mut usize,
-    count: usize,
+    batch: &mut Entries,
 ) -> io::Result<Option<u16>> {
     if units.is_empty() || units.len() > u16::MAX as usize {
         return Ok(None);
@@ -98,13 +121,9 @@ fn push_utf16_name(
             if matches!(ascii[units.len() - 1], b' ' | b'.') {
                 return Ok(None);
             }
-            budget(names_bytes, units.len(), count)?;
-            // SAFETY-FREE: every byte was verified < 128 above.
             if let Ok(s) = std::str::from_utf8(&ascii[..units.len()]) {
-                names
-                    .try_reserve(s.len())
-                    .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, LIMIT))?;
-                names.push_str(s);
+                batch.reserve_entry(s.len())?;
+                batch.names.push_str(s);
                 return Ok(Some(s.len() as u16));
             }
             return Ok(None);
@@ -120,11 +139,8 @@ fn push_utf16_name(
     if !valid_name(scratch) {
         return Ok(None);
     }
-    budget(names_bytes, scratch.len(), count)?;
-    names
-        .try_reserve(scratch.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, LIMIT))?;
-    names.push_str(scratch);
+    batch.reserve_entry(scratch.len())?;
+    batch.names.push_str(scratch);
     Ok(Some(scratch.len() as u16))
 }
 
@@ -134,11 +150,8 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<Entries> {
         static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0; 8192]);
     }
     BUF.with_borrow_mut(|buf| {
-        let mut items = Vec::new();
-        let mut names = String::new();
+        let mut batch = Entries::default();
         let mut scratch = String::new();
-        let mut skipped = 0;
-        let mut names_bytes = 0;
         let mut records = 0;
         loop {
             if p.cancel.load(Relaxed) || p.limited.load(Relaxed) {
@@ -158,7 +171,7 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<Entries> {
                 if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
                     break;
                 }
-                if items.is_empty() && matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
+                if batch.items.is_empty() && matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
                     return portable(path, p);
                 }
                 return Err(e);
@@ -193,22 +206,16 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<Entries> {
                 };
                 if units != [46] && units != [46, 46] {
                     if info.FileAttributes & win::FILE_ATTRIBUTE_REPARSE_POINT == 0
-                        && let Some(len) = push_utf16_name(
-                            units,
-                            &mut scratch,
-                            &mut names,
-                            &mut names_bytes,
-                            items.len() + 1,
-                        )?
+                        && let Some(len) = push_utf16_name(units, &mut scratch, &mut batch)?
                     {
-                        items.push(Entry {
+                        batch.items.push(Entry {
                             size: info.EndOfFile as u64,
                             frn: info.FileId as u64,
                             len,
                             dir: info.FileAttributes & win::FILE_ATTRIBUTE_DIRECTORY != 0,
                         });
                     } else {
-                        skipped += 1
+                        batch.skipped += 1
                     }
                 }
                 if step == 0 {
@@ -217,19 +224,12 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<Entries> {
                 offset += step;
             }
         }
-        Ok(Entries {
-            items,
-            names,
-            skipped,
-        })
+        Ok(batch)
     })
 }
 
 fn portable(path: &Path, p: &Progress) -> io::Result<Entries> {
-    let mut items = Vec::new();
-    let mut names = String::new();
-    let mut skipped = 0;
-    let mut names_bytes = 0;
+    let mut batch = Entries::default();
     for (i, entry) in fs::read_dir(path)?.enumerate() {
         if i >= 500_000 || (i.is_multiple_of(4096) && !headroom(128 << 20)) {
             return Err(io::Error::new(io::ErrorKind::OutOfMemory, LIMIT));
@@ -243,32 +243,26 @@ fn portable(path: &Path, p: &Progress) -> io::Result<Entries> {
             && let Ok(name) = entry.file_name().into_string()
             && valid_name(&name)
         {
-            budget(&mut names_bytes, name.len(), items.len() + 1)?;
-            names
-                .try_reserve(name.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, LIMIT))?;
-            names.push_str(&name);
-            items.push(Entry {
+            batch.reserve_entry(name.len())?;
+            batch.names.push_str(&name);
+            batch.items.push(Entry {
                 size: meta.len(),
                 frn: 0,
                 len: name.len() as u16,
                 dir: meta.is_dir(),
             });
         } else {
-            skipped += 1
+            batch.skipped += 1
         }
     }
-    Ok(Entries {
-        items,
-        names,
-        skipped,
-    })
+    Ok(batch)
 }
 
 #[test]
 fn directory_budget_counts_owned_name_bytes() {
-    let mut names = 0;
-    budget(&mut names, 256, 4).unwrap();
-    let error = budget(&mut names, 64 << 20, 5).unwrap_err();
+    let mut batch = Entries::default();
+    batch.reserve_entry(256).unwrap();
+    assert!(batch.names.capacity() >= 256);
+    let error = batch.reserve_entry(DIRECTORY_BYTES).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
 }

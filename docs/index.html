@@ -28,7 +28,7 @@
     "description": "Open-source disk space analyzer for Windows with a folder tree, interactive treemap and largest-file search.",
     "operatingSystem": "Windows 10 or 11 x64",
     "applicationCategory": "UtilitiesApplication",
-    "softwareVersion": "0.1.0",
+    "softwareVersion": "0.2.0",
     "isAccessibleForFree": true,
     "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
     "author": {"@type": "Person", "name": "NhanAZ", "url": "https://github.com/NhanAZ"},
@@ -85,8 +85,8 @@
       <h2>Common questions</h2>
       <details open><summary>How do I find the largest files on my PC?</summary><p>Choose a drive or folder under New scan, then select Largest files. Tree lists up to 100 files in descending size order. Enter part of a filename to narrow the results.</p></details>
       <details><summary>Does Tree need administrator rights?</summary><p>No. Tree works with regular permissions. For a whole NTFS drive, you can restart as administrator to try reading the Master File Table directly.</p></details>
-      <details><summary>Does my file list stay on my computer?</summary><p>Yes. Tree keeps its index locally. Saved snapshots contain unencrypted file names, hierarchy, sizes and root identity. Turn off Save index locally in Preferences to remove them.</p></details>
-      <details><summary>What happens when I reopen Tree?</summary><p>Tree can load the saved snapshot and verify it in the background. Deletion stays disabled during verification. On fixed drives in a regular session, live updates follow changes in batches. You can also keep Tree running in the system tray.</p></details>
+      <details><summary>Does my file list stay on my computer?</summary><p>Yes. Tree keeps its index locally. Saved snapshots contain unencrypted file names, hierarchy, sizes, file references, root identity and an optional journal position. Turn off Save index locally in Preferences to remove them.</p></details>
+      <details><summary>What happens when I reopen Tree?</summary><p>On supported NTFS drives, Tree loads the saved index and checks the Windows change journal for changes since your last session. Upgrading from 0.1.0 requires one full scan. Deletion stays disabled during verification. On fixed drives in a regular session, live updates follow changes in batches. You can also keep Tree running in the system tray.</p></details>
       <details><summary>Does Tree clean up files automatically?</summary><p>No. You choose what to remove and confirm each deletion. Review the path and contents first. Moving a folder to the Recycle Bin can include newly added files.</p></details>
     </section>
   </main>

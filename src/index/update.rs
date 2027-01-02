@@ -155,10 +155,17 @@ impl Index {
         let mut buffered_bytes = 0usize;
         let mut examined = 0usize;
         let parent_list: Vec<Id> = parents.into_iter().collect();
-        for chunk in parent_list.chunks(32) {
+        // Bound completed reads held by collect(), separately from changes
+        // retained until the replacement index is assembled.
+        const IN_FLIGHT: usize = (128 << 20) / scan::entries::DIRECTORY_BYTES;
+        for chunk in parent_list.chunks(IN_FLIGHT) {
             ensure!(!progress.cancel.load(Relaxed), "Cancelled");
             let paths: Vec<PathBuf> = chunk.iter().map(|&id| self.path(id)).collect();
-            let reads = if paths.len() >= 4 {
+            ensure!(
+                scan::headroom(paths.len() * scan::entries::DIRECTORY_BYTES),
+                cache::MemoryLimit
+            );
+            let reads = if paths.len() >= 2 {
                 scan::read_many(&paths, progress)?
             } else {
                 paths

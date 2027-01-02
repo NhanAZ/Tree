@@ -6,10 +6,10 @@ Windows x64, release build, four Rayon workers. Each test ran in its own process
 
 | Synthetic workload | Result | Highest sampled private memory |
 | --- | --- | ---: |
-| 20 rounds of 501,000 entries each | Preview, full index, snapshot round trip and 500,000 search hits per round | 145.5 MiB |
-| 3,000,000 entries | Skipped oversized preview, sorted the index and returned 2,997,000 files in order | 242.9 MiB |
+| 20 rounds of 501,000 entries each | Preview, full index, snapshot round trip and 500,000 search hits per round | 147.4 MiB |
+| 3,000,000 entries | Skipped oversized preview, sorted the index and returned 2,997,000 files in order | 233.0 MiB |
 
-The first test kept the preview, full index and decoded copy alive together. After each round it dropped all three and retained the serialized buffer for reuse. Private memory after cleanup was 35.3 MiB in round 4 and 35.6 MiB in round 20. The external sampler polled every 50 ms and can miss short peaks. Usage on other workloads can differ.
+The first test kept the preview, full index and decoded copy alive together. After each round it dropped all three and retained the serialized buffer for reuse. Private memory after cleanup was 35.6 MiB in round 4 and 35.7 MiB in round 20. These samples combine in-process checkpoints and an external poll every 50 ms. Short peaks can be missed. Usage on other workloads can differ.
 
 The regular test suite passed with one, four and six Rayon workers. A separate test on a temporary NTFS folder checked journal replay against a fresh directory walk, including a move and a hard link. See the [release checks](RELEASING.md#index-stability-checks) for reproduction commands and the outstanding VM scenarios.
 

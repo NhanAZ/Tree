@@ -45,5 +45,12 @@ jobs:
         env:
           RAYON_NUM_THREADS: 4
         run: cargo test --release --locked stress_index_lifecycle -- --ignored --nocapture
+      - name: Verify large search results
+        timeout-minutes: 5
+        run: cargo test --release --locked stress_index_three_million -- --ignored --nocapture
+      - name: Check MFT reads and cancellation on the hosted scratch volume
+        if: github.event_name != 'pull_request'
+        timeout-minutes: 3
+        run: cargo test --release --locked hosted_ntfs_volume -- --ignored --nocapture
       - name: Compile the desktop app
         run: cargo build --release --locked

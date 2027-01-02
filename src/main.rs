@@ -215,13 +215,30 @@ impl Tree {
         cx.notify();
     }
 
+    fn choose_location(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.deleting.is_some() || self.restarting {
+            return;
+        }
+        self.notice = None;
+        self.view = ViewMode::Tree;
+        self.clear(cx);
+        self.directory_only = false;
+        // Selecting a different drive is not consent to a raw volume scan.
+        let prompt = self.elevated && scan::is_drive(&root);
+        self.begin(root, prompt, cx);
+    }
+
     fn start(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.begin(root, false, cx);
+    }
+
+    fn begin(&mut self, root: PathBuf, prompt: bool, cx: &mut Context<Self>) {
         if self.deleting.is_some() || self.restarting {
             return;
         }
         self.menu = None;
         self.confirmation = None;
-        self.admin_ready = false;
+        self.admin_ready = prompt;
         self.error = None;
         self.hovered = None;
         self.progress.cancel.store(true, Relaxed);
@@ -237,12 +254,21 @@ impl Tree {
         self.index = Arc::default();
         self.root = root.clone();
         self.partial = false;
-        self.scanning = true;
+        self.scanning = !prompt;
         self.started = Instant::now();
         self.scroll = UniformListScrollHandle::new();
         self.drag = None;
         self.progress = Arc::default();
-        self.launch_scan(root, cx);
+        if prompt {
+            self.session.store(true, Relaxed);
+            self.refreshing = false;
+            self.watching = false;
+            self.cached = false;
+            self.journal_used = false;
+            cx.notify();
+        } else {
+            self.launch_scan(root, cx);
+        }
     }
 
     fn tick(&self, cx: &mut Context<Self>) {
@@ -288,14 +314,7 @@ impl Tree {
                 && let Some(root) = paths.pop()
             {
                 let _ = this.update(cx, |this, cx| {
-                    if this.deleting.is_some() || this.restarting {
-                        return;
-                    }
-                    this.notice = None;
-                    this.directory_only = false;
-                    this.view = ViewMode::Tree;
-                    this.clear(cx);
-                    this.start(root, cx);
+                    this.choose_location(root, cx);
                 });
             }
         })
