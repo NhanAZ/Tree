@@ -15,8 +15,10 @@ use windows_sys::{
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const KEY: &str = "TreeStorageExplorer";
 const PROP: *const u16 = w!("Tree.StorageExplorer.Tray.1");
+const EXITING: *const u16 = w!("Tree.StorageExplorer.Exiting.1");
 const CALLBACK: u32 = WM_APP + 0x4a3;
 const OPEN: u32 = WM_APP + 0x4a4;
+const EXIT: u32 = WM_APP + 0x4a5;
 
 pub fn startup() -> bool {
     CURRENT_USER
@@ -110,7 +112,7 @@ pub fn reopen(background: bool) -> bool {
 pub fn hide(window: &gpui::Window) -> bool {
     if let Some(hwnd) = handle(window) {
         unsafe {
-            if !GetPropW(hwnd, PROP).is_null() {
+            if !GetPropW(hwnd, PROP).is_null() && GetPropW(hwnd, EXITING).is_null() {
                 ShowWindow(hwnd, SW_HIDE);
                 return true;
             }
@@ -122,6 +124,7 @@ pub fn hide(window: &gpui::Window) -> bool {
 fn uninstall(hwnd: HWND) {
     unsafe {
         RemovePropW(hwnd, PROP);
+        RemovePropW(hwnd, EXITING);
         icon(hwnd, NIM_DELETE);
         RemoveWindowSubclass(hwnd, Some(callback), 1);
     }
@@ -168,6 +171,14 @@ unsafe extern "system" fn callback(
                 show(hwnd);
                 return 0;
             }
+            EXIT => {
+                SetPropW(hwnd, EXITING, hwnd);
+                let result = DefSubclassProc(hwnd, WM_CLOSE, 0, 0);
+                if IsWindow(hwnd) != 0 {
+                    RemovePropW(hwnd, EXITING);
+                }
+                return result;
+            }
             CALLBACK => {
                 match lp as u32 {
                     WM_LBUTTONUP => show(hwnd),
@@ -195,8 +206,7 @@ unsafe extern "system" fn callback(
                             1 => show(hwnd),
                             2 => {
                                 show(hwnd);
-                                uninstall(hwnd);
-                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                PostMessageW(hwnd, EXIT, 0, 0);
                             }
                             _ => {}
                         }

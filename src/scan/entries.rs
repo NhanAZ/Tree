@@ -11,10 +11,17 @@ use std::{
 use windows_sys::Win32::{Foundation::ERROR_NO_MORE_FILES, Storage::FileSystem as win};
 
 pub(crate) struct Entry {
-    pub name: String,
-    pub dir: bool,
     pub size: u64,
     pub frn: u64,
+    pub len: u16,
+    pub dir: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Entries {
+    pub items: Vec<Entry>,
+    pub names: String,
+    pub skipped: u64,
 }
 
 fn open(path: &Path) -> io::Result<fs::File> {
@@ -55,21 +62,83 @@ fn handle_ref(file: &fs::File) -> io::Result<u64> {
 
 // Count owned names as well as the entry table. A count limit alone
 // permits hundreds of MiB of long UTF-8 names per reader.
-fn budget(names: &mut usize, capacity: usize, count: usize) -> io::Result<()> {
-    *names += capacity;
+fn budget(names: &mut usize, extra: usize, count: usize) -> io::Result<()> {
+    *names += extra;
     if *names + count.next_power_of_two() * size_of::<Entry>() > 64 << 20 {
         return Err(io::Error::new(io::ErrorKind::OutOfMemory, LIMIT));
     }
     Ok(())
 }
 
-pub fn read(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
+fn push_utf16_name(
+    units: &[u16],
+    scratch: &mut String,
+    names: &mut String,
+    names_bytes: &mut usize,
+    count: usize,
+) -> io::Result<Option<u16>> {
+    if units.is_empty() || units.len() > u16::MAX as usize {
+        return Ok(None);
+    }
+    if units.len() <= 260 {
+        let mut ascii = [0u8; 260];
+        let mut all_ascii = true;
+        for (dst, &u) in ascii.iter_mut().zip(units.iter()) {
+            if u >= 128 {
+                all_ascii = false;
+                break;
+            }
+            let b = u as u8;
+            if matches!(b, b'\\' | b'/' | b':' | 0) {
+                return Ok(None);
+            }
+            *dst = b;
+        }
+        if all_ascii {
+            if matches!(ascii[units.len() - 1], b' ' | b'.') {
+                return Ok(None);
+            }
+            budget(names_bytes, units.len(), count)?;
+            // SAFETY-FREE: every byte was verified < 128 above.
+            if let Ok(s) = std::str::from_utf8(&ascii[..units.len()]) {
+                names
+                    .try_reserve(s.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, LIMIT))?;
+                names.push_str(s);
+                return Ok(Some(s.len() as u16));
+            }
+            return Ok(None);
+        }
+    }
+    scratch.clear();
+    for ch in char::decode_utf16(units.iter().copied()) {
+        let Ok(ch) = ch else {
+            return Ok(None);
+        };
+        scratch.push(ch);
+    }
+    if !valid_name(scratch) {
+        return Ok(None);
+    }
+    budget(names_bytes, scratch.len(), count)?;
+    names
+        .try_reserve(scratch.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, LIMIT))?;
+    names.push_str(scratch);
+    Ok(Some(scratch.len() as u16))
+}
+
+pub fn read(path: &Path, p: &Progress) -> io::Result<Entries> {
     let file = open(path)?;
-    thread_local! {static BUF:RefCell<Vec<u64>>=RefCell::new(vec![0;8192]);}
+    thread_local! {
+        static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0; 8192]);
+    }
     BUF.with_borrow_mut(|buf| {
         let mut items = Vec::new();
+        let mut names = String::new();
+        let mut scratch = String::new();
         let mut skipped = 0;
-        let mut names = 0;
+        let mut names_bytes = 0;
         let mut records = 0;
         loop {
             if p.cancel.load(Relaxed) || p.limited.load(Relaxed) {
@@ -124,15 +193,19 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
                 };
                 if units != [46] && units != [46, 46] {
                     if info.FileAttributes & win::FILE_ATTRIBUTE_REPARSE_POINT == 0
-                        && let Ok(name) = String::from_utf16(units)
-                        && valid_name(&name)
+                        && let Some(len) = push_utf16_name(
+                            units,
+                            &mut scratch,
+                            &mut names,
+                            &mut names_bytes,
+                            items.len() + 1,
+                        )?
                     {
-                        budget(&mut names, name.capacity(), items.len() + 1)?;
                         items.push(Entry {
-                            name,
-                            dir: info.FileAttributes & win::FILE_ATTRIBUTE_DIRECTORY != 0,
                             size: info.EndOfFile as u64,
                             frn: info.FileId as u64,
+                            len,
+                            dir: info.FileAttributes & win::FILE_ATTRIBUTE_DIRECTORY != 0,
                         });
                     } else {
                         skipped += 1
@@ -144,14 +217,19 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
                 offset += step;
             }
         }
-        Ok((items, skipped))
+        Ok(Entries {
+            items,
+            names,
+            skipped,
+        })
     })
 }
 
-fn portable(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
+fn portable(path: &Path, p: &Progress) -> io::Result<Entries> {
     let mut items = Vec::new();
+    let mut names = String::new();
     let mut skipped = 0;
-    let mut names = 0;
+    let mut names_bytes = 0;
     for (i, entry) in fs::read_dir(path)?.enumerate() {
         if i >= 500_000 || (i.is_multiple_of(4096) && !headroom(128 << 20)) {
             return Err(io::Error::new(io::ErrorKind::OutOfMemory, LIMIT));
@@ -165,18 +243,26 @@ fn portable(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
             && let Ok(name) = entry.file_name().into_string()
             && valid_name(&name)
         {
-            budget(&mut names, name.capacity(), items.len() + 1)?;
+            budget(&mut names_bytes, name.len(), items.len() + 1)?;
+            names
+                .try_reserve(name.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, LIMIT))?;
+            names.push_str(&name);
             items.push(Entry {
-                name,
-                dir: meta.is_dir(),
                 size: meta.len(),
                 frn: 0,
+                len: name.len() as u16,
+                dir: meta.is_dir(),
             });
         } else {
             skipped += 1
         }
     }
-    Ok((items, skipped))
+    Ok(Entries {
+        items,
+        names,
+        skipped,
+    })
 }
 
 #[test]

@@ -6,15 +6,17 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::{
     fs::{self, File, OpenOptions},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     sync::atomic::Ordering::Relaxed,
 };
 use windows::{
     Win32::{
+        Foundation::HANDLE,
         Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
+            DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FileDispositionInfo, SetFileInformationByHandle,
         },
         System::Com::*,
         UI::Shell::*,
@@ -30,9 +32,9 @@ pub enum Mode {
 
 // Keep parents open without FILE_SHARE_DELETE while working beneath them.
 // OPEN_REPARSE_POINT ensures we inspect a junction itself, never its target.
-pub(crate) fn pin_dir(path: &Path) -> Result<File> {
+fn open_dir(path: &Path, access: u32) -> Result<File> {
     let handle = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .access_mode(access)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)?;
@@ -42,6 +44,24 @@ pub(crate) fn pin_dir(path: &Path) -> Result<File> {
         "Folder changed or is a link"
     );
     Ok(handle)
+}
+
+pub(crate) fn pin_dir(path: &Path) -> Result<File> {
+    open_dir(path, FILE_READ_ATTRIBUTES.0)
+}
+
+fn mark_delete(file: &File) -> std::io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: file owns a valid handle opened with DELETE access, and info is initialized.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
 }
 
 pub fn remove(tree: &Index, id: Id, mode: Mode, progress: &Progress) -> Result<()> {
@@ -90,17 +110,34 @@ fn validate(tree: &Index, id: Id, path: &Path) -> Result<()> {
 
 fn permanent(tree: &Index, id: Id, path: &Path, progress: &Progress) -> Result<()> {
     ensure!(!progress.cancel.load(Relaxed), "Deletion stopped");
-    if tree.node(id).dir {
-        let guard = pin_dir(path)?;
+    let n = tree.node(id);
+    if n.dir {
+        let guard = open_dir(path, (DELETE | FILE_READ_ATTRIBUTES).0)?;
         // Only remove indexed entries. New, skipped or inaccessible contents keep the folder alive.
         tree.children(id).par_iter().try_for_each(|&child| {
             permanent(tree, child, &path.join(tree.name(child)), progress)
         })?;
+        mark_delete(&guard).with_context(|| format!("Cannot remove {}", path.display()))?;
         drop(guard);
-        fs::remove_dir(path).with_context(|| format!("Cannot remove {}", path.display()))?;
     } else {
-        validate(tree, id, path)?;
-        fs::remove_file(path).with_context(|| format!("Cannot remove {}", path.display()))?;
+        ensure!(
+            valid_name(tree.name(id)),
+            "{} changed since the scan",
+            path.display()
+        );
+        let file = OpenOptions::new()
+            .access_mode((DELETE | FILE_READ_ATTRIBUTES).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .with_context(|| format!("Cannot remove {}", path.display()))?;
+        let meta = file.metadata()?;
+        ensure!(
+            !reparse(&meta) && !meta.is_dir() && meta.len() == n.bytes,
+            "{} changed since the scan",
+            path.display()
+        );
+        mark_delete(&file).with_context(|| format!("Cannot remove {}", path.display()))?;
     }
     progress.done.fetch_add(1, Relaxed);
     Ok(())
@@ -189,6 +226,22 @@ mod tests {
         fs::write(&new, b"new")?;
         assert!(remove(&tree, 1, Mode::Permanent, &p).is_err());
         assert_eq!(fs::read(new)?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_deletion_respects_readonly_files() -> Result<()> {
+        let root = tempdir()?;
+        let file = root.path().join("locked.txt");
+        fs::write(&file, b"keep")?;
+        let orig = fs::metadata(&file)?.permissions();
+        let mut perms = orig.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms)?;
+        let tree = scan(root.path().to_owned(), &Progress::default())?;
+        assert!(remove(&tree, 1, Mode::Permanent, &Progress::default()).is_err());
+        assert!(file.exists());
+        fs::set_permissions(&file, orig)?;
         Ok(())
     }
 

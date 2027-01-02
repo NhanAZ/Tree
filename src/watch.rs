@@ -33,6 +33,7 @@ impl Batch {
         if self.overflow {
             return;
         }
+        let mut units = Vec::new();
         loop {
             if data.len() < 12 || self.paths.len() >= 8192 {
                 self.invalidate();
@@ -47,12 +48,14 @@ impl Batch {
                 self.invalidate();
                 return;
             }
-            let units = data[12..12 + len]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|v| u16::from_le_bytes([v[0], v[1]]))
-                .collect::<Vec<_>>();
+            units.clear();
+            units.extend(
+                data[12..12 + len]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|v| u16::from_le_bytes([v[0], v[1]])),
+            );
             if let Ok(name) = String::from_utf16(&units) {
                 let path = root.join(name);
                 if path.starts_with(root) && !excluded.is_some_and(|cache| path.starts_with(cache))

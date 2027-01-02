@@ -287,14 +287,21 @@ fn read_mft<S: ReadAt>(root: &Path, mft: &Mft<S>, progress: &Progress) -> Result
 }
 
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= u16::MAX as usize
-        && !name
-            .as_bytes()
-            .iter()
-            .any(|b| matches!(b, b'\\' | b'/' | b':' | 0))
-        && !name.contains('\u{fffd}')
-        && !name.ends_with([' ', '.'])
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > u16::MAX as usize {
+        return false;
+    }
+    if matches!(bytes[bytes.len() - 1], b' ' | b'.') {
+        return false;
+    }
+    let mut ascii = true;
+    for &b in bytes {
+        if matches!(b, b'\\' | b'/' | b':' | 0) {
+            return false;
+        }
+        ascii &= b < 0x80;
+    }
+    ascii || !name.contains('\u{fffd}')
 }
 
 pub fn reparse(meta: &fs::Metadata) -> bool {
@@ -308,6 +315,30 @@ pub(crate) fn walk(root: PathBuf, progress: &Progress, hint: (usize, usize)) -> 
     extend(index, 0, root, progress)
 }
 
+static READERS: LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
+    LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(6))
+            .thread_name(|i| format!("Tree directory {i}"))
+            .build()
+    });
+
+pub(crate) fn read_many(
+    paths: &[PathBuf],
+    progress: &Progress,
+) -> Result<Vec<std::io::Result<entries::Entries>>> {
+    use rayon::prelude::*;
+    let pool = READERS
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("Directory workers unavailable: {e}"))?;
+    Ok(pool.install(|| {
+        paths
+            .par_iter()
+            .map(|path| entries::read(path, progress))
+            .collect()
+    }))
+}
+
 pub(crate) fn extend(
     index: Index,
     parent: Id,
@@ -316,13 +347,6 @@ pub(crate) fn extend(
 ) -> Result<Index> {
     // Blocking directory reads must not starve search or preview sorting on
     // Rayon's global pool, especially on a cold drive.
-    static READERS: LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
-        LazyLock::new(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(rayon::current_num_threads().min(6))
-                .thread_name(|i| format!("Tree directory {i}"))
-                .build()
-        });
     ensure!(!progress.cancel.load(Relaxed), "Cancelled");
     let tree = Arc::new(Mutex::new(index));
     if parent == 0 {
@@ -353,17 +377,15 @@ struct Work {
     workers: usize,
 }
 
-type Batch = (Vec<entries::Entry>, u64);
-
 fn drain<'s>(
     scope: &rayon::Scope<'s>,
     tree: &'s Mutex<Index>,
     pending: &'s Mutex<Work>,
     progress: &'s Progress,
-    mut initial: Option<(Id, Batch)>,
+    mut initial: Option<(Id, entries::Entries)>,
 ) {
     while !progress.cancel.load(Relaxed) && !progress.limited.load(Relaxed) {
-        let (parent, (batch, skipped)) = if let Some(first) = initial.take() {
+        let (parent, batch) = if let Some(first) = initial.take() {
             first
         } else {
             let parent = {
@@ -387,27 +409,21 @@ fn drain<'s>(
                 }
             }
         };
-        let names = batch.iter().map(|e| e.name.len()).sum();
         let mut index = tree.lock().unwrap();
         let (n, _) = index.capacity_hint();
-        if (n / 16384 != (n + batch.len()) / 16384 && !headroom(192 << 20))
-            || index.reserve_batch(batch.len(), names).is_err()
+        if (n / 16384 != (n + batch.items.len()) / 16384 && !headroom(192 << 20))
+            || index
+                .reserve_batch(batch.items.len(), batch.names.len())
+                .is_err()
         {
             progress.limited.store(true, Relaxed);
             return;
         }
-        index.skipped += skipped;
-        let first = index.next_id();
-        for (offset, entry) in batch.iter().enumerate() {
-            if offset.is_multiple_of(4096) && progress.cancel.load(Relaxed) {
-                return;
-            }
-            let id = index.add(parent, &entry.name, entry.dir, entry.size);
-            index.set_reference(id, entry.frn);
-        }
+        index.skipped += batch.skipped;
+        let first = index.add_batch(parent, &batch);
         drop(index);
-        progress.done.fetch_add(batch.len() as u64, Relaxed);
-        let dirs = batch.iter().filter(|e| e.dir).count();
+        progress.done.fetch_add(batch.items.len() as u64, Relaxed);
+        let dirs = batch.items.iter().filter(|e| e.dir).count();
         if dirs == 0 {
             continue;
         }
@@ -418,6 +434,7 @@ fn drain<'s>(
         }
         work.ids.extend(
             batch
+                .items
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.dir)

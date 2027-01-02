@@ -139,11 +139,13 @@ fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<
         } else {
             node.parent
         };
-        data.extend((parent | ((node.dir as u32) << 31)).to_le_bytes());
-        data.extend(node.frn.to_le_bytes());
-        data.extend(node.bytes.to_le_bytes());
-        data.extend(node.len.to_le_bytes());
-        data.extend(&index.names.as_bytes()[node.start..node.start + node.len as usize]);
+        let mut rec = [0u8; 22];
+        rec[..4].copy_from_slice(&(parent | ((node.dir as u32) << 31)).to_le_bytes());
+        rec[4..12].copy_from_slice(&node.frn.to_le_bytes());
+        rec[12..20].copy_from_slice(&node.bytes.to_le_bytes());
+        rec[20..22].copy_from_slice(&node.len.to_le_bytes());
+        data.extend_from_slice(&rec);
+        data.extend_from_slice(&index.names.as_bytes()[node.start..node.start + node.len as usize]);
         if data.len() >= BLOCK {
             ensure!(!cancel.load(Relaxed), "Cancelled");
             crc.update(&data);
@@ -166,7 +168,14 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
         .unwrap())
 }
 
+#[cfg(test)]
 fn decode(root: &Path, data: &[u8], cancel: &AtomicBool) -> Result<Index> {
+    let mut index = parse_snapshot(root, data, cancel)?;
+    index.finish_checked(cancel)?;
+    Ok(index)
+}
+
+fn parse_snapshot(root: &Path, data: &[u8], cancel: &AtomicBool) -> Result<Index> {
     ensure!((40..=LIMIT).contains(&data.len()), "Invalid snapshot size");
     let (mut bytes, check) = data.split_at(data.len() - 4);
     ensure!(
@@ -226,15 +235,13 @@ fn decode(root: &Path, data: &[u8], cancel: &AtomicBool) -> Result<Index> {
             dir.dir && (dir.count == 0 || dir.first + dir.count == i as Id),
             "Invalid directory"
         );
-        let id = index.add(parent, name, tag >> 31 != 0, size);
-        index.set_reference(id, frn);
+        index.add_with_ref(parent, name, tag >> 31 != 0, size, frn);
     }
     ensure!(bytes.is_empty(), "Unexpected trailing data");
     ensure!(
         index.cursor.is_none() || index.has_references(),
         "Missing NTFS identity"
     );
-    index.finish_checked(cancel)?;
     Ok(index)
 }
 
@@ -256,7 +263,10 @@ pub fn load(root: &Path, path: &Path, cancel: &AtomicBool) -> Result<Index> {
     }
     ensure!(f.read(&mut [0])? == 0, "Snapshot changed during read");
     ensure!(!cancel.load(Relaxed), "Cancelled");
-    decode(root, &data, cancel)
+    let mut index = parse_snapshot(root, &data, cancel)?;
+    drop(data);
+    index.finish_checked(cancel)?;
+    Ok(index)
 }
 
 pub fn save(index: &Index, path: &Path, cancel: &AtomicBool) -> Result<()> {

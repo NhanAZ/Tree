@@ -288,7 +288,11 @@ impl Tree {
                 && let Some(root) = paths.pop()
             {
                 let _ = this.update(cx, |this, cx| {
+                    if this.deleting.is_some() || this.restarting {
+                        return;
+                    }
                     this.notice = None;
+                    this.directory_only = false;
                     this.view = ViewMode::Tree;
                     this.clear(cx);
                     this.start(root, cx);
@@ -540,6 +544,7 @@ impl Tree {
                     }
                     this.selected = None;
                     this.hovered = None;
+                    this.map_hover = None;
                     this.open.retain(|&item| !index.name(item).is_empty());
                     this.search(cx);
                     if !this.elevated && this.cache_enabled && scan::fixed(&this.root) {
@@ -588,7 +593,7 @@ impl Tree {
             self.input.focus_handle(cx).focus(window);
         } else if k.key == "f5" && !self.admin_ready {
             self.rescan(cx);
-        } else if self.mapping() && !self.scanning && self.error.is_none() {
+        } else if !self.admin_ready && self.mapping() && !self.scanning && self.error.is_none() {
             if self.input.focus_handle(cx).is_focused(window) {
                 return;
             }

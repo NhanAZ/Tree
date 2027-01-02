@@ -38,7 +38,10 @@ pub struct Node {
     start: usize,
     len: u16,
     pub dir: bool,
+    ascii: bool,
 }
+
+const _: () = assert!(size_of::<Node>() == 48);
 
 #[derive(Default)]
 pub struct Index {
@@ -50,6 +53,7 @@ pub struct Index {
     pub skipped: u64,
     pub mft: bool,
     pub cursor: Option<crate::journal::Cursor>,
+    unicode_fold: bool,
 }
 
 impl Index {
@@ -65,6 +69,11 @@ impl Index {
     }
 
     pub fn reserve_batch(&mut self, entries: usize, names: usize) -> Result<()> {
+        if entries <= self.nodes.capacity() - self.nodes.len()
+            && names <= self.names.capacity() - self.names.len()
+        {
+            return Ok(());
+        }
         let nodes = target(
             self.nodes.len(),
             entries,
@@ -105,6 +114,7 @@ impl Index {
         copy.nodes.extend_from_slice(&self.nodes);
         copy.names.push_str(&self.names);
         copy.skipped = self.skipped;
+        copy.unicode_fold = self.unicode_fold;
         Ok(copy)
     }
 
@@ -134,13 +144,26 @@ impl Index {
     }
 
     pub fn path(&self, mut id: Id) -> PathBuf {
-        let mut parts = Vec::new();
+        let mut stack = [0 as Id; 32];
+        let mut depth = 0usize;
+        let mut extra = Vec::new();
+        let mut bytes = self.root.as_os_str().len();
         while id != 0 {
-            parts.push(self.name(id));
-            id = self.node(id).parent;
+            let n = self.node(id);
+            bytes += 1 + n.len as usize;
+            if depth < stack.len() {
+                stack[depth] = id;
+                depth += 1;
+            } else {
+                extra.push(id);
+            }
+            id = n.parent;
         }
-        let mut path = self.root.clone();
-        path.extend(parts.into_iter().rev());
+        let mut path = PathBuf::with_capacity(bytes);
+        path.push(&self.root);
+        for &part in extra.iter().rev().chain(stack[..depth].iter().rev()) {
+            path.push(self.name(part));
+        }
         path
     }
 
@@ -151,6 +174,17 @@ impl Index {
 
     // Each directory is appended as one contiguous batch. Parents always precede children.
     pub fn add(&mut self, parent: Id, name: &str, dir: bool, bytes: u64) -> Id {
+        self.add_with_ref(parent, name, dir, bytes, 0)
+    }
+
+    pub(crate) fn add_with_ref(
+        &mut self,
+        parent: Id,
+        name: &str,
+        dir: bool,
+        bytes: u64,
+        frn: u64,
+    ) -> Id {
         let id = self.next_id();
         let p = &mut self.nodes[parent as usize];
         if p.count == 0 {
@@ -158,16 +192,60 @@ impl Index {
         }
         debug_assert_eq!(p.first + p.count, id);
         p.count += 1;
+        let ascii = name.is_ascii();
+        if !ascii && !self.unicode_fold {
+            self.unicode_fold = has_ascii_fold(name);
+        }
         self.nodes.push(Node {
             bytes: if dir { 0 } else { bytes },
+            frn,
             parent,
             dir,
+            ascii,
             start: self.names.len(),
             len: name.len() as u16,
             ..Default::default()
         });
         self.names.push_str(name);
         id
+    }
+
+    pub(crate) fn add_batch(&mut self, parent: Id, batch: &crate::scan::entries::Entries) -> Id {
+        let first = self.next_id();
+        let count = batch.items.len() as u32;
+        if count == 0 {
+            return first;
+        }
+        let p = &mut self.nodes[parent as usize];
+        if p.count == 0 {
+            p.first = first;
+        }
+        debug_assert_eq!(p.first + p.count, first);
+        p.count += count;
+        let mut offset = self.names.len();
+        let batch_ascii = batch.names.is_ascii();
+        if !batch_ascii && !self.unicode_fold {
+            self.unicode_fold = has_ascii_fold(&batch.names);
+        }
+        self.names.push_str(&batch.names);
+        let names_bytes = self.names.as_bytes();
+        self.nodes.extend(batch.items.iter().map(|entry| {
+            let start = offset;
+            let len = entry.len as usize;
+            offset += len;
+            let ascii = batch_ascii || names_bytes[start..offset].is_ascii();
+            Node {
+                bytes: if entry.dir { 0 } else { entry.size },
+                frn: entry.frn,
+                parent,
+                dir: entry.dir,
+                ascii,
+                start,
+                len: entry.len,
+                ..Default::default()
+            }
+        }));
+        first
     }
 
     pub fn has_references(&self) -> bool {
@@ -262,15 +340,21 @@ impl Index {
                 return;
             }
         }
+        let mut checked = 0usize;
         while let Some(&id) = ids.first() {
-            if cancel.load(Relaxed) {
+            checked += 1;
+            if checked.is_multiple_of(64) && cancel.load(Relaxed) {
                 return;
             }
             let count = self.node(self.node(id).parent).count as usize;
             let (group, rest) = ids.split_at_mut(count);
             if count >= 32_768 {
                 group.par_sort_unstable_by(|&a, &b| self.compare(a, b));
-            } else {
+            } else if count == 2 {
+                if self.compare(group[0], group[1]).is_gt() {
+                    group.swap(0, 1);
+                }
+            } else if count > 2 {
                 group.sort_unstable_by(|&a, &b| self.compare(a, b));
             }
             ids = rest;
@@ -346,28 +430,66 @@ impl Index {
     // Walk the existing ranking, skipping directories and detached entries.
     pub fn largest_files(&self, text: &str, cancel: &AtomicBool) -> Vec<Id> {
         let needle = text.to_lowercase();
-        self.ranked
+        if cancel.load(Relaxed) {
+            return Vec::new();
+        }
+        if needle.is_empty() {
+            return self
+                .ranked
+                .iter()
+                .copied()
+                .take_while(|_| !cancel.load(Relaxed))
+                .filter(|&id| !self.node(id).dir && !self.name(id).is_empty())
+                .take(100)
+                .collect();
+        }
+        let matcher = Matcher::new(needle);
+        let prefix = self.ranked.len().min(65_536);
+        let mut out: Vec<Id> = self.ranked[..prefix]
             .iter()
             .copied()
-            .take_while(|_| !cancel.load(Relaxed))
-            .filter(|&id| {
-                !self.node(id).dir
-                    && !self.name(id).is_empty()
-                    && (needle.is_empty() || self.matches(id, &needle))
+            .enumerate()
+            .take_while(|&(i, _)| !i.is_multiple_of(1024) || !cancel.load(Relaxed))
+            .filter_map(|(_, id)| {
+                let n = self.node(id);
+                (!n.dir
+                    && n.len != 0
+                    && matcher.matches(&self.names[n.start..n.start + n.len as usize], n.ascii))
+                .then_some(id)
             })
             .take(100)
-            .collect()
-    }
-
-    fn matches(&self, id: Id, needle: &str) -> bool {
-        let name = self.name(id);
-        if name.is_ascii() {
-            name.as_bytes()
-                .windows(needle.len())
-                .any(|s| s.eq_ignore_ascii_case(needle.as_bytes()))
-        } else {
-            name.to_lowercase().contains(needle)
+            .collect();
+        if cancel.load(Relaxed) {
+            return Vec::new();
         }
+        if out.len() >= 100 || prefix == self.ranked.len() {
+            return out;
+        }
+        for chunk in self.ranked[prefix..].chunks(262_144) {
+            if cancel.load(Relaxed) {
+                return Vec::new();
+            }
+            let hits: Vec<Id> = chunk
+                .par_iter()
+                .with_min_len(4096)
+                .copied()
+                .filter(|&id| {
+                    let n = self.node(id);
+                    !n.dir
+                        && n.len != 0
+                        && matcher.matches(&self.names[n.start..n.start + n.len as usize], n.ascii)
+                })
+                .collect();
+            if cancel.load(Relaxed) {
+                return Vec::new();
+            }
+            let need = 100 - out.len();
+            out.extend(hits.into_iter().take(need));
+            if out.len() >= 100 {
+                break;
+            }
+        }
+        out
     }
 
     #[cfg(test)]
@@ -380,6 +502,192 @@ impl Index {
         if needle.is_empty() || cancel.load(Relaxed) {
             return Ok(vec![]);
         }
+        let matcher = Matcher::new(needle);
+        let total = self.nodes.len().saturating_sub(1);
+        if total == 0 {
+            return Ok(vec![]);
+        }
+        let raw_swar = matcher.ascii && !self.unicode_fold;
+        // Probe the first 32k nodes to gauge hit density. For typical queries
+        // (< 25% match rate), sequential scan + sorting packed u64 keys is far
+        // faster and still bounded; for dense queries, stream self.ranked directly.
+        const PROBE: usize = 8_192;
+        let probe_end = (1 + PROBE).min(self.nodes.len());
+        let mut keys: Vec<u64> = Vec::new();
+        let mut large = false;
+        if raw_swar {
+            self.scan_names_chunk(1, probe_end, &matcher, &mut keys, &mut large, cancel);
+        } else {
+            for id in 1..probe_end {
+                if id.is_multiple_of(4096) && cancel.load(Relaxed) {
+                    return Ok(Vec::new());
+                }
+                let n = &self.nodes[id];
+                if n.len != 0
+                    && matcher.matches(&self.names[n.start..n.start + n.len as usize], n.ascii)
+                {
+                    let bytes = n.bytes;
+                    large |= bytes > u32::MAX as u64;
+                    keys.push(((u32::MAX as u64 - bytes.min(u32::MAX as u64)) << 32) | id as u64);
+                }
+            }
+        }
+        if cancel.load(Relaxed) {
+            return Ok(Vec::new());
+        }
+        if probe_end < self.nodes.len() && keys.len() * 4 >= probe_end - 1 {
+            drop(keys);
+            return self.search_ranked(&matcher, cancel);
+        }
+        for start in (probe_end..self.nodes.len()).step_by(262_144) {
+            if cancel.load(Relaxed) {
+                return Ok(Vec::new());
+            }
+            let end = (start + 262_144).min(self.nodes.len());
+            let mut chunk_large = false;
+            let matches: Vec<u64> = if raw_swar {
+                const SUBCHUNK: usize = 16_384;
+                let chunks = (end - start).div_ceil(SUBCHUNK);
+                let parts: Vec<(Vec<u64>, bool)> = (0..chunks)
+                    .into_par_iter()
+                    .map(|i| {
+                        let lo = start + i * SUBCHUNK;
+                        let hi = (lo + SUBCHUNK).min(end);
+                        let mut acc = Vec::new();
+                        let mut big = false;
+                        self.scan_names_chunk(lo, hi, &matcher, &mut acc, &mut big, cancel);
+                        (acc, big)
+                    })
+                    .collect();
+                let total_hits: usize = parts.iter().map(|(c, _)| c.len()).sum();
+                let mut flat = Vec::with_capacity(total_hits);
+                for (c, big) in parts {
+                    chunk_large |= big;
+                    flat.extend(c);
+                }
+                flat
+            } else {
+                let pairs: Vec<(u64, bool)> = (start..end)
+                    .into_par_iter()
+                    .with_min_len(4096)
+                    .filter_map(|id| {
+                        let n = &self.nodes[id];
+                        if n.len == 0 {
+                            return None;
+                        }
+                        let name = &self.names[n.start..n.start + n.len as usize];
+                        matcher.matches(name, n.ascii).then(|| {
+                            let bytes = n.bytes;
+                            (
+                                ((u32::MAX as u64 - bytes.min(u32::MAX as u64)) << 32) | id as u64,
+                                bytes > u32::MAX as u64,
+                            )
+                        })
+                    })
+                    .collect();
+                let mut flat = Vec::with_capacity(pairs.len());
+                for (k, big) in pairs {
+                    chunk_large |= big;
+                    flat.push(k);
+                }
+                flat
+            };
+            let _ = chunk_large;
+            if cancel.load(Relaxed) {
+                return Ok(Vec::new());
+            }
+            let capacity = target(keys.len(), matches.len(), keys.capacity(), MAX_ITEMS, 4096)?;
+            if capacity > keys.capacity() {
+                if capacity >= 65536 {
+                    ensure!(headroom(capacity * size_of::<u64>()), MemoryLimit);
+                }
+                keys.try_reserve_exact(capacity - keys.len())
+                    .map_err(|_| MemoryLimit)?;
+            }
+            large |= chunk_large;
+            keys.extend(matches);
+        }
+        if cancel.load(Relaxed) {
+            return Ok(Vec::new());
+        }
+        if keys.len() >= 4096 {
+            keys.par_sort_unstable();
+        } else {
+            keys.sort_unstable();
+        }
+        let mut rows = Vec::new();
+        if keys.len() >= 131_072 {
+            ensure!(headroom(keys.len() * size_of::<Id>()), MemoryLimit);
+        }
+        rows.try_reserve_exact(keys.len())
+            .map_err(|_| MemoryLimit)?;
+        let big_count = if large {
+            keys.partition_point(|&key| key <= u32::MAX as u64)
+        } else {
+            0
+        };
+        rows.extend(keys.into_iter().map(|k| k as Id));
+        if big_count > 1 {
+            rows[..big_count].par_sort_unstable_by_key(|&id| self.rank_key(id));
+        }
+        Ok(rows)
+    }
+
+    fn scan_names_chunk(
+        &self,
+        lo: usize,
+        hi: usize,
+        matcher: &Matcher,
+        out: &mut Vec<u64>,
+        large: &mut bool,
+        cancel: &AtomicBool,
+    ) {
+        if lo >= hi {
+            return;
+        }
+        let slice = &self.nodes[lo..hi];
+        let base = slice[0].start;
+        let last = &slice[slice.len() - 1];
+        let end = last.start + last.len as usize;
+        let hay = &self.names.as_bytes()[base..end];
+        let nb = matcher.needle.as_bytes();
+        let m = nb.len();
+        if hay.len() < m {
+            return;
+        }
+        let limit = hay.len() - m + 1;
+        let mut pos = 0usize;
+        let mut node_cursor = 0usize;
+        let mut checks = 0usize;
+        while let Some(hit) = matcher.find_first(hay, pos, limit) {
+            checks += 1;
+            if checks.is_multiple_of(4096) && cancel.load(Relaxed) {
+                return;
+            }
+            if matcher.verify_at(hay, hit) {
+                let abs = base + hit;
+                let step = slice[node_cursor..].partition_point(|n| n.start <= abs);
+                if step > 0 {
+                    node_cursor += step - 1;
+                    let n = &slice[node_cursor];
+                    let node_end = n.start + n.len as usize;
+                    if abs + m <= node_end {
+                        let bytes = n.bytes;
+                        *large |= bytes > u32::MAX as u64;
+                        out.push(
+                            ((u32::MAX as u64 - bytes.min(u32::MAX as u64)) << 32)
+                                | (lo + node_cursor) as u64,
+                        );
+                        pos = node_end - base;
+                        continue;
+                    }
+                }
+            }
+            pos = hit + 1;
+        }
+    }
+
+    fn search_ranked(&self, matcher: &Matcher, cancel: &AtomicBool) -> Result<Vec<Id>> {
         // Bound parallel scratch space to one block of the existing ranking.
         let mut rows = Vec::new();
         for chunk in self.ranked.chunks(131072) {
@@ -390,7 +698,11 @@ impl Index {
                 .par_iter()
                 .with_min_len(4096)
                 .copied()
-                .filter(|&id| !cancel.load(Relaxed) && self.matches(id, &needle))
+                .filter(|&id| {
+                    let n = self.node(id);
+                    n.len != 0
+                        && matcher.matches(&self.names[n.start..n.start + n.len as usize], n.ascii)
+                })
                 .collect();
             if cancel.load(Relaxed) {
                 return Ok(Vec::new());
@@ -406,6 +718,152 @@ impl Index {
             rows.extend(matches);
         }
         Ok(rows)
+    }
+}
+
+fn has_ascii_fold(s: &str) -> bool {
+    s.chars()
+        .any(|c| !c.is_ascii() && c.to_lowercase().any(|l| l.is_ascii()))
+}
+
+struct Matcher {
+    needle: String,
+    masks: [u8; 64],
+    first: u8,
+    first_mask: u8,
+    last: u8,
+    last_mask: u8,
+    v_first: u64,
+    v_mask: u64,
+    ascii: bool,
+}
+
+impl Matcher {
+    fn new(needle: String) -> Self {
+        let ascii = needle.is_ascii();
+        let mut masks = [0u8; 64];
+        let nb = needle.as_bytes();
+        let mut first = 0;
+        let mut first_mask = 0;
+        let mut last = 0;
+        let mut last_mask = 0;
+        if ascii && !nb.is_empty() {
+            for (dst, &b) in masks.iter_mut().zip(nb.iter()) {
+                *dst = if b.is_ascii_lowercase() { 0x20 } else { 0 };
+            }
+            first = nb[0];
+            first_mask = masks[0];
+            last = nb[nb.len() - 1];
+            last_mask = if last.is_ascii_lowercase() { 0x20 } else { 0 };
+        }
+        Self {
+            needle,
+            masks,
+            first,
+            first_mask,
+            last,
+            last_mask,
+            v_first: first as u64 * 0x0101_0101_0101_0101,
+            v_mask: first_mask as u64 * 0x0101_0101_0101_0101,
+            ascii,
+        }
+    }
+
+    #[inline]
+    fn find_first(&self, hay: &[u8], mut i: usize, limit: usize) -> Option<usize> {
+        while i + 8 <= limit {
+            let chunk = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+            let eq = (chunk | self.v_mask) ^ self.v_first;
+            let hit = eq.wrapping_sub(0x0101_0101_0101_0101) & !eq & 0x8080_8080_8080_8080;
+            if hit != 0 {
+                return Some(i + (hit.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        while i < limit {
+            if (hay[i] | self.first_mask) == self.first {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn verify_at(&self, hay: &[u8], i: usize) -> bool {
+        let nb = self.needle.as_bytes();
+        let m = nb.len();
+        if m == 1 {
+            return true;
+        }
+        if (hay[i + m - 1] | self.last_mask) != self.last {
+            return false;
+        }
+        let mut j = 1;
+        while j + 1 < m {
+            let b = hay[i + j];
+            let eq = if j < 64 {
+                (b | self.masks[j]) == nb[j]
+            } else {
+                b.to_ascii_lowercase() == nb[j]
+            };
+            if !eq {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn matches(&self, name: &str, name_ascii: bool) -> bool {
+        if !self.ascii {
+            return !name_ascii && name.to_lowercase().contains(&self.needle);
+        }
+        let nb = self.needle.as_bytes();
+        let m = nb.len();
+        let hay = name.as_bytes();
+        if hay.len() < m {
+            return false;
+        }
+        if !name_ascii {
+            return name.to_lowercase().contains(&self.needle);
+        }
+        if m == 1 {
+            return if self.first_mask == 0 {
+                hay.contains(&self.first)
+            } else {
+                hay.iter().any(|&b| (b | 0x20) == self.first)
+            };
+        }
+        let end = hay.len() - m + 1;
+        let mut i = 0;
+        while i < end {
+            if (hay[i] | self.first_mask) == self.first
+                && (hay[i + m - 1] | self.last_mask) == self.last
+            {
+                let mut ok = true;
+                let mut j = 1;
+                while j + 1 < m {
+                    let b = hay[i + j];
+                    let eq = if j < 64 {
+                        (b | self.masks[j]) == nb[j]
+                    } else {
+                        b.to_ascii_lowercase() == nb[j]
+                    };
+                    if !eq {
+                        ok = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if ok {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
     }
 }
 
@@ -514,6 +972,52 @@ mod tests {
         assert_eq!(tree.node(0).bytes, 55);
         assert_eq!(tree.children(0), &[b]);
         assert!(tree.search("other", &AtomicBool::new(false)).is_empty());
+    }
+
+    #[test]
+    fn search_handles_boundaries_unicode_folds_and_large_ranked_scans() {
+        let cancel = AtomicBool::new(false);
+        let mut tree = Index::new("C:\\".into());
+        let a = tree.add(0, "foo", false, 10);
+        let b = tree.add(0, "bar", false, 20);
+        let c = tree.add(0, "ảnh.PNG", false, 5);
+        let d = tree.add(
+            0,
+            "long-0123456789012345678901234567890123456789012345678901234567890123456789.TXT",
+            false,
+            30,
+        );
+        let mut expected_large = Vec::new();
+        for i in 0..80_000u64 {
+            let id = tree.add(0, &format!("item-{i:05}.dat"), false, i % 5);
+            if i == 79_999 {
+                expected_large.push(id);
+            }
+        }
+        tree.finish();
+        assert!(tree.search("ob", &cancel).is_empty());
+        assert_eq!(tree.search(".png", &cancel), vec![c]);
+        assert_eq!(tree.search("ẢNH", &cancel), vec![c]);
+        assert_eq!(
+            tree.search(
+                "0123456789012345678901234567890123456789012345678901234567890123456789.txt",
+                &cancel
+            ),
+            vec![d]
+        );
+        assert_eq!(tree.search("a", &cancel).first().copied(), Some(b));
+        assert_eq!(tree.largest_files("79999.DAT", &cancel), expected_large);
+        assert!(tree.search("foo", &cancel).contains(&a));
+        tree.detach(a);
+        assert!(tree.search("foo", &cancel).is_empty());
+
+        let mut folded = Index::new("C:\\".into());
+        let istanbul = folded.add(0, "İstanbul.log", false, 12);
+        let kelvin = folded.add(0, "Kelvin.txt", false, 8);
+        folded.finish();
+        assert_eq!(folded.search("i", &cancel), vec![istanbul, kelvin]);
+        assert_eq!(folded.search("i\u{307}stanbul", &cancel), vec![istanbul]);
+        assert_eq!(folded.search("kelvin", &cancel), vec![kelvin]);
     }
 }
 

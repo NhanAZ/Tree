@@ -248,11 +248,13 @@ impl Tree {
                     self.session.store(true, Relaxed);
                     self.progress.cancel.store(true, Relaxed);
                     self.watching = false;
-                } else if on && !self.watching {
+                } else if on && !self.watching && scan::fixed(&self.root) {
                     // The watcher must be attached before enumeration starts.
-                    if self.refreshing || self.scanning {
+                    if self.scanning {
                         self.start(self.root.clone(), cx);
+                        self.menu = Some(Menu::Settings);
                     } else {
+                        self.refreshing = false;
                         self.rescan(cx);
                     }
                 }
@@ -278,19 +280,25 @@ impl Tree {
         Ok(())
     }
 
-    fn settings(&self, cx: &mut Context<Self>) -> Div {
+    fn settings(&self, height: f32, cx: &mut Context<Self>) -> Div {
         let c = self.colors;
-        panel(c).w(px(350.)).gap(px(10.)).child(semibold().text_size(px(15.)).child("Appearance"))
-            .child(line().w_full().justify_between().p(px(3.)).rounded(px(9.)).bg(rgb(c.track))
-                .children(theme::Theme::OPTIONS.map(|mode|segment(c,mode.label(),mode.icon(),mode.label(),mode==self.theme)
-                    .on_click(cx.listener(move |this,_,window,cx|{
-                        this.theme=mode;
-                        if let Err(e)=mode.save(){this.notice=Some(format!("Could not save appearance. {e}"));}
-                        this.apply_colors(window,cx);
-                    })))))
-            .child(separator(c))
-            .when(self.elevated,|s|s.child(div().text_size(px(12.)).text_color(rgb(c.muted))
-                .child("These preferences apply to regular windows. Administrator scans stay separate and run only in the foreground.")))
+        panel(c).w(px(350.)).child(
+            stack()
+                .id("settings-scroll")
+                .gap(px(10.))
+                .max_h(px((height - 104.).max(180.)))
+                .overflow_y_scroll()
+                .child(semibold().text_size(px(15.)).child("Appearance"))
+                .child(line().w_full().justify_between().p(px(3.)).rounded(px(9.)).bg(rgb(c.track))
+                    .children(theme::Theme::OPTIONS.map(|mode|segment(c,mode.label(),mode.icon(),mode.label(),mode==self.theme)
+                        .on_click(cx.listener(move |this,_,window,cx|{
+                            this.theme=mode;
+                            if let Err(e)=mode.save(){this.notice=Some(format!("Could not save appearance. {e}"));}
+                            this.apply_colors(window,cx);
+                        })))))
+                .child(separator(c))
+                .when(self.elevated,|s|s.child(div().text_size(px(12.)).text_color(rgb(c.muted))
+                    .child("These preferences apply to regular windows. Administrator scans stay separate and run only in the foreground.")))
                 .children([
                     ("Cache","Save index locally", self.cache_enabled,"Open the saved index while Tree checks for changes. Turn off to clear saved indexes."),
                     ("Live","Live updates",self.live,"Follow changes on fixed drives while Tree is running."),
@@ -307,10 +315,11 @@ impl Tree {
                             })))
                 }))
                 .child(separator(c))
-            .child(stack().gap(px(6.)).child(line().gap(px(7.)).child(icon("shield-check",16.,c.secondary)).child(semibold().child("Administrator access")))
-                .child(div().text_size(px(12.5)).text_color(rgb(c.muted)).child(if self.elevated {"Deletion uses administrator permissions. Open Tree normally to use the saved index."} else if self.scanning || self.refreshing {"Finish or stop this scan before switching to administrator mode."}else{"Choose a scan method after approval. Deletion also runs as administrator."})))
-            .when_else(self.elevated,|s|s.child(line().gap(px(7.)).text_color(rgb(c.secondary)).child(icon("check",16.,c.good)).child("Running as administrator")),
-                |s|s.child(button("restart","Restart as administrator",c.secondary).outline().disabled(self.scanning || self.refreshing).on_click(cx.listener(|this,_,w,cx|this.restart_as_admin(w,cx)))))
+                .child(stack().gap(px(6.)).child(line().gap(px(7.)).child(icon("shield-check",16.,c.secondary)).child(semibold().child("Administrator access")))
+                    .child(div().text_size(px(12.5)).text_color(rgb(c.muted)).child(if self.elevated {"Deletion uses administrator permissions. Open Tree normally to use the saved index."} else if self.scanning || self.refreshing {"Finish or stop this scan before switching to administrator mode."}else{"Choose a scan method after approval. Deletion also runs as administrator."})))
+                .when_else(self.elevated,|s|s.child(line().gap(px(7.)).text_color(rgb(c.secondary)).child(icon("check",16.,c.good)).child("Running as administrator")),
+                    |s|s.child(button("restart","Restart as administrator",c.secondary).outline().disabled(self.scanning || self.refreshing).on_click(cx.listener(|this,_,w,cx|this.restart_as_admin(w,cx)))))
+        )
     }
 
     fn locations(&self, cx: &mut Context<Self>) -> Div {
@@ -371,6 +380,7 @@ impl Tree {
                             .when(path == self.root, |s| s.child(icon("check", 16., c.accent)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.clear(cx);
+                                this.directory_only = false;
                                 this.view = ViewMode::Tree;
                                 this.notice = None;
                                 this.start(path.clone(), cx);
@@ -411,7 +421,13 @@ impl Tree {
             )
     }
 
-    pub(super) fn menu_panel(&self, menu: Menu, side: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn menu_panel(
+        &self,
+        menu: Menu,
+        side: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let c = self.colors;
         let close = div().absolute().inset_0().occlude().on_mouse_down(
             MouseButton::Left,
@@ -426,7 +442,7 @@ impl Tree {
                 .absolute()
                 .right(px(3. * CAPTION_WIDTH + CAPTION_INSET + TOOLBAR_END_GAP))
                 .top(px(52.))
-                .child(enter("settings-in", self.settings(cx))),
+                .child(enter("settings-in", self.settings(height, cx))),
             Menu::Drives => div()
                 .absolute()
                 .left(px(side - 135.))
@@ -485,7 +501,9 @@ impl Tree {
         let c = self.colors;
         let permanent = mode == Mode::Permanent;
         let busy = self.deleting.is_some();
-        let id = self.chosen().expect("a deletion always has a selected row");
+        let Some(id) = self.chosen() else {
+            return div();
+        };
         let n = self.index.node(id);
         let done = self.progress.done.load(Relaxed);
         let total = self.progress.total.load(Relaxed);

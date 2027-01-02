@@ -53,7 +53,7 @@ impl Tree {
                 let next = match ids.iter().position(|&id| Some(id) == self.map_selection) {
                     None => 0,
                     Some(i) if k.key == "up" => i.saturating_sub(1),
-                    Some(i) => (i + 1).min(ids.len() - 1),
+                    Some(i) => (i + 1).min(ids.len().saturating_sub(1)),
                 };
                 self.map_selection = ids.get(next).copied();
             }
@@ -154,7 +154,7 @@ impl Tree {
                                         },
                                         |s| s.font_weight(FontWeight::SEMIBOLD),
                                     )
-                                    .child(div().truncate().child(label)),
+                                    .child(div().min_w_0().truncate().child(label)),
                             )
                     })),
             )
@@ -289,6 +289,7 @@ impl Tree {
                             })
                             .child(
                                 semibold()
+                                    .min_w_0()
                                     .truncate()
                                     .flex_1()
                                     .text_size(px(if compact {
@@ -361,6 +362,7 @@ impl Tree {
                 .child(
                     semibold()
                         .flex_1()
+                        .min_w_0()
                         .truncate()
                         .text_color(rgb(c.text))
                         .child(self.tile_name(tile)),

@@ -133,10 +133,7 @@ impl TextInput {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.replace_text_in_range(
                 None,
-                &text.replace(
-                    "
-", " ",
-                ),
+                &text.replace("\r\n", " ").replace(['\r', '\n'], " "),
                 window,
                 cx,
             );
@@ -161,6 +158,7 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.selection_reversed = false;
         cx.notify()
     }
 

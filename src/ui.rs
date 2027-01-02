@@ -55,7 +55,7 @@ fn caption(
         .h_full()
         .child(
             line()
-                .id("caption-face")
+                .id((id, 1usize))
                 .size(px(32.))
                 .rounded(px(7.))
                 .justify_center()
@@ -204,7 +204,7 @@ impl Tree {
                                     c.muted,
                                 ))
                             })
-                            .child(semibold().truncate().child(label)),
+                            .child(semibold().min_w_0().truncate().child(label)),
                     )
                     .child(
                         div()
@@ -327,7 +327,9 @@ impl Tree {
                         s.cursor_pointer()
                             .hover(move |s| s.bg(rgb(c.hover)))
                             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                                this.highlight(on.then_some(id), cx)
+                                if *on || this.hovered == Some(id) {
+                                    this.highlight(on.then_some(id), cx);
+                                }
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focus.focus(window);
@@ -341,9 +343,10 @@ impl Tree {
                             .bg(rgb(shade))
                             .flex_none(),
                     )
-                    .child(div().truncate().flex_1().child(name))
+                    .child(div().min_w_0().truncate().flex_1().child(name))
                     .child(
                         div()
+                            .flex_none()
                             .text_color(rgb(c.secondary))
                             .text_size(px(12.5))
                             .child(bytes(size)),
@@ -568,7 +571,7 @@ impl Render for Tree {
             .child(self.status(cx))
             .when_some(self.notice.as_ref(), |s, msg| s.child(self.toast(msg, cx)))
             .when_some(self.menu, |s, menu| {
-                s.child(self.menu_panel(menu, side, cx))
+                s.child(self.menu_panel(menu, side, f32::from(size.height), cx))
             })
             .when(self.restarting, |s| {
                 s.child(

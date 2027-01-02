@@ -9,12 +9,9 @@ use std::{
     path::Path,
 };
 
-struct Entry {
-    name: String,
-    bytes: u64,
-    dir: bool,
-    keep: Option<Id>,
-    frn: u64,
+struct ChangedDir {
+    entries: scan::entries::Entries,
+    keeps: Vec<Option<Id>>,
 }
 
 impl Index {
@@ -36,31 +33,61 @@ impl Index {
         replaced: &HashSet<PathBuf>,
         progress: &Progress,
     ) -> Result<Option<Index>> {
-        // Resolve shared parents once. Bound work on wide or deeply nested
-        // directories and let the journal recover an excessive burst.
+        // Resolve shared parents once, memoizing ancestor directories so wide
+        // fan-outs don't repeat linear child scans across the same directory.
         let mut parents = HashSet::new();
         let mut visited = HashSet::new();
+        let mut resolved: HashMap<&Path, (Id, bool)> = HashMap::new();
+        resolved.insert(&self.root, (0, true));
         let mut remaining = 16_000_000usize;
+        let mut pending_parts = Vec::new();
         for path in paths {
             ensure!(!progress.cancel.load(Relaxed), "Cancelled");
             if let Some(p) = path.parent() {
                 if !visited.insert(p) {
                     continue;
                 }
-                let mut id = 0;
-                for part in p.strip_prefix(&self.root)?.iter() {
-                    let children = self.children(id);
-                    remaining = remaining
-                        .checked_sub(children.len() + 1)
-                        .ok_or_else(|| anyhow::anyhow!("Notification lookup budget exceeded"))?;
-                    let Some(&child) = children.iter().find(|&&c| part == self.name(c)) else {
-                        break;
-                    };
-                    if !self.node(child).dir {
-                        break;
-                    }
-                    id = child;
+                if let Some(&(id, _)) = resolved.get(p) {
+                    parents.insert(id);
+                    continue;
                 }
+                let _ = p.strip_prefix(&self.root)?;
+                pending_parts.clear();
+                let mut cur = p;
+                let (mut id, mut exact) = loop {
+                    if let Some(&found) = resolved.get(cur) {
+                        break found;
+                    }
+                    pending_parts.push(cur);
+                    let Some(up) = cur.parent() else {
+                        break (0, true);
+                    };
+                    cur = up;
+                };
+                if exact {
+                    for anc in pending_parts.drain(..).rev() {
+                        let Some(part) = anc.file_name() else {
+                            continue;
+                        };
+                        let children = self.children(id);
+                        remaining = remaining.checked_sub(children.len() + 1).ok_or_else(|| {
+                            anyhow::anyhow!("Notification lookup budget exceeded")
+                        })?;
+                        let Some(&child) = children.iter().find(|&&c| part == self.name(c)) else {
+                            resolved.insert(anc, (id, false));
+                            exact = false;
+                            break;
+                        };
+                        if !self.node(child).dir {
+                            resolved.insert(anc, (id, false));
+                            exact = false;
+                            break;
+                        }
+                        id = child;
+                        resolved.insert(anc, (id, true));
+                    }
+                }
+                resolved.entry(p).or_insert((id, exact));
                 parents.insert(id);
             }
         }
@@ -76,6 +103,14 @@ impl Index {
         if delta.parents.is_empty() && delta.files.is_empty() {
             return Ok(None);
         }
+        let mut bloom = [0u64; 1024];
+        let use_bloom = delta.parents.len() + delta.files.len() <= 16_384;
+        if use_bloom {
+            for &frn in delta.parents.iter().chain(delta.files.iter()) {
+                let h = frn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48;
+                bloom[(h as usize) >> 6] |= 1u64 << (h & 63);
+            }
+        }
         let mut seen = HashSet::new();
         let mut aliases = HashSet::new();
         // Include every known hard link, plus the old and new parents of
@@ -86,6 +121,12 @@ impl Index {
             }
             if id != 0 && node.len == 0 {
                 continue;
+            }
+            if use_bloom {
+                let h = node.frn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48;
+                if (bloom[(h as usize) >> 6] >> (h & 63)) & 1 == 0 {
+                    continue;
+                }
             }
             if node.dir && delta.parents.contains(&node.frn) {
                 parents.insert(id as Id);
@@ -109,88 +150,92 @@ impl Index {
         progress: &Progress,
     ) -> Result<Option<Index>> {
         let mut sizes = HashMap::new();
-        let mut changes = HashMap::new();
+        let mut changes: HashMap<Id, ChangedDir> = HashMap::new();
         let mut buffered = 0usize;
         let mut buffered_bytes = 0usize;
         let mut examined = 0usize;
-        for parent in parents {
+        let parent_list: Vec<Id> = parents.into_iter().collect();
+        for chunk in parent_list.chunks(32) {
             ensure!(!progress.cancel.load(Relaxed), "Cancelled");
-            let path = self.path(parent);
-            let entries = match scan::entries::read(&path, progress) {
-                Ok((entries, _)) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && parent != 0 => continue,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        && self.children(parent).is_empty() =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
+            let paths: Vec<PathBuf> = chunk.iter().map(|&id| self.path(id)).collect();
+            let reads = if paths.len() >= 4 {
+                scan::read_many(&paths, progress)?
+            } else {
+                paths
+                    .iter()
+                    .map(|path| scan::entries::read(path, progress))
+                    .collect()
             };
-            ensure!(scan::headroom(128 << 20), cache::MemoryLimit);
-            examined += entries.len();
-            ensure!(examined <= scan::MAX_ITEMS, "Too many entries to refresh");
-            let old: HashMap<_, _> = self
-                .children(parent)
-                .iter()
-                .map(|&id| (self.name(id), id))
-                .collect();
-            let mut replacement = Vec::new();
-            replacement
-                .try_reserve_exact(entries.len())
-                .map_err(|_| cache::MemoryLimit)?;
-            let mut different = false;
-            for (i, entry) in entries.into_iter().enumerate() {
-                if i.is_multiple_of(4096) {
-                    ensure!(!progress.cancel.load(Relaxed), "Cancelled");
-                }
-                let scan::entries::Entry {
-                    name,
-                    size,
-                    dir,
-                    frn,
-                } = entry;
-                // NTFS directory entries for other links can still report the
-                // old length. Query the file once and use it for every alias.
-                let size = if !dir && aliases.contains(&frn) {
-                    match sizes.entry(frn) {
-                        std::collections::hash_map::Entry::Occupied(v) => *v.get(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            let size = scan::entries::file_size(&path.join(&name), frn)?;
-                            v.insert(size);
-                            size
-                        }
+            for ((&parent, path), read_result) in chunk.iter().zip(paths).zip(reads) {
+                ensure!(!progress.cancel.load(Relaxed), "Cancelled");
+                let mut entries = match read_result {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && parent != 0 => continue,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && self.children(parent).is_empty() =>
+                    {
+                        continue;
                     }
-                } else {
-                    size
+                    Err(e) => return Err(e.into()),
                 };
-                let keep = old.get(name.as_str()).copied().filter(|&id| {
-                    let n = self.node(id);
-                    n.dir == dir
-                        && n.frn == frn
-                        && (dir || n.bytes == size)
-                        && !(dir && !replaced.is_empty() && replaced.contains(&path.join(&name)))
-                });
-                different |= keep.is_none();
-                replacement.push(Entry {
-                    name,
-                    bytes: size,
-                    frn,
-                    dir,
-                    keep,
-                });
-            }
-            if different || old.len() != replacement.len() {
-                buffered += replacement.len();
-                buffered_bytes += replacement.capacity() * size_of::<Entry>()
-                    + replacement.iter().map(|e| e.name.capacity()).sum::<usize>();
-                ensure!(
-                    buffered <= 1_000_000
-                        && buffered_bytes <= 128 << 20
-                        && scan::headroom(128 << 20),
-                    cache::MemoryLimit
-                );
-                changes.insert(parent, replacement);
+                ensure!(scan::headroom(128 << 20), cache::MemoryLimit);
+                examined += entries.items.len();
+                ensure!(examined <= scan::MAX_ITEMS, "Too many entries to refresh");
+                let old: HashMap<_, _> = self
+                    .children(parent)
+                    .iter()
+                    .map(|&id| (self.name(id), id))
+                    .collect();
+                let mut keeps = Vec::new();
+                keeps
+                    .try_reserve_exact(entries.items.len())
+                    .map_err(|_| cache::MemoryLimit)?;
+                let mut different = false;
+                let mut offset = 0usize;
+                for (i, entry) in entries.items.iter_mut().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        ensure!(!progress.cancel.load(Relaxed), "Cancelled");
+                    }
+                    let name = &entries.names[offset..offset + entry.len as usize];
+                    offset += entry.len as usize;
+                    // NTFS directory entries for other links can still report the
+                    // old length. Query the file once and use it for every alias.
+                    if !entry.dir && aliases.contains(&entry.frn) {
+                        entry.size = match sizes.entry(entry.frn) {
+                            std::collections::hash_map::Entry::Occupied(v) => *v.get(),
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                let size = scan::entries::file_size(&path.join(name), entry.frn)?;
+                                v.insert(size);
+                                size
+                            }
+                        };
+                    }
+                    let keep = old.get(name).copied().filter(|&id| {
+                        let n = self.node(id);
+                        n.dir == entry.dir
+                            && n.frn == entry.frn
+                            && (entry.dir || n.bytes == entry.size)
+                            && !(entry.dir
+                                && !replaced.is_empty()
+                                && replaced.contains(&path.join(name)))
+                    });
+                    different |= keep.is_none();
+                    keeps.push(keep);
+                }
+                if different || old.len() != entries.items.len() {
+                    buffered += entries.items.len();
+                    buffered_bytes += entries.items.capacity() * size_of::<scan::entries::Entry>()
+                        + entries.names.capacity()
+                        + keeps.capacity() * size_of::<Option<Id>>();
+                    ensure!(
+                        buffered <= 1_000_000
+                            && buffered_bytes <= 128 << 20
+                            && scan::headroom(128 << 20),
+                        cache::MemoryLimit
+                    );
+                    changes.insert(parent, ChangedDir { entries, keeps });
+                }
             }
         }
         if changes.is_empty() {
@@ -207,16 +252,17 @@ impl Index {
         let mut added = Vec::new();
         while let Some((old, new)) = stack.pop() {
             ensure!(!progress.cancel.load(Relaxed), "Cancelled");
-            if let Some(items) = changes.remove(&old) {
-                next.reserve_batch(items.len(), items.iter().map(|e| e.name.len()).sum())?;
-                for (i, item) in items.into_iter().enumerate() {
+            if let Some(changed) = changes.remove(&old) {
+                next.reserve_batch(changed.entries.items.len(), changed.entries.names.len())?;
+                let first = next.add_batch(new, &changed.entries);
+                for (i, (item, keep)) in changed.entries.items.iter().zip(changed.keeps).enumerate()
+                {
                     if i.is_multiple_of(4096) {
                         ensure!(!progress.cancel.load(Relaxed), "Cancelled");
                     }
-                    let id = next.add(new, &item.name, item.dir, item.bytes);
-                    next.set_reference(id, item.frn);
                     if item.dir {
-                        if let Some(prev) = item.keep {
+                        let id = first + i as Id;
+                        if let Some(prev) = keep {
                             stack.push((prev, id));
                         } else {
                             added.push(id);
@@ -234,8 +280,7 @@ impl Index {
                         ensure!(!progress.cancel.load(Relaxed), "Cancelled");
                     }
                     let n = self.node(child);
-                    let id = next.add(new, self.name(child), n.dir, n.bytes);
-                    next.set_reference(id, n.frn);
+                    let id = next.add_with_ref(new, self.name(child), n.dir, n.bytes, n.frn);
                     if n.dir && (n.count != 0 || changes.contains_key(&child)) {
                         stack.push((child, id));
                     }
@@ -322,5 +367,52 @@ fn repeated_branch_replacement_matches_fresh_walk() -> Result<()> {
             assert_eq!(current.node(actual).bytes, expected.node(id).bytes);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn refresh_memoizes_wide_ancestors_across_many_subfolders() -> Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let wide = root.join("wide");
+    fs::create_dir(&wide)?;
+    for i in 0..200 {
+        let sub = wide.join(format!("sub-{i}"));
+        fs::create_dir(&sub)?;
+        fs::write(sub.join("a"), b"x")?;
+    }
+    let p = Progress::default();
+    let tree = scan::scan(root.into(), &p)?;
+    let mut changed = HashSet::new();
+    for i in 0..200 {
+        let f = wide.join(format!("sub-{i}")).join("a");
+        fs::write(&f, b"updated")?;
+        changed.insert(f);
+    }
+    let updated = tree.refresh(&changed, &HashSet::new(), &p)?.unwrap();
+    assert_eq!(updated.node(0).bytes, 200 * 7);
+    assert_eq!(updated.node(0).files, 200);
+
+    // Ensure a missing branch doesn't misresolve a sibling with the same leaf name.
+    fs::create_dir_all(wide.join("other"))?;
+    fs::write(wide.join("other/keep"), b"abc")?;
+    let with_other = scan::scan(root.into(), &p)?;
+    fs::create_dir_all(wide.join("missing/deep/other"))?;
+    fs::write(wide.join("missing/deep/other/added"), b"xyz")?;
+    let missing_paths = HashSet::from([
+        wide.join("missing/deep/file"),
+        wide.join("missing/deep/other/added"),
+    ]);
+    let after_missing = with_other
+        .refresh(&missing_paths, &HashSet::new(), &p)?
+        .unwrap();
+    assert_eq!(after_missing.node(0).bytes, 200 * 7 + 6);
+    assert!(
+        after_missing
+            .find_path(&wide.join("missing/deep/other/added"))
+            .is_some()
+    );
+    assert!(after_missing.find_path(&wide.join("other/keep")).is_some());
     Ok(())
 }
