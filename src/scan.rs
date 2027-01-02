@@ -1,3 +1,4 @@
+pub(crate) mod entries;
 use crate::index::{Id, Index};
 use anyhow::{Result, ensure};
 use ntfs_ng::{
@@ -27,8 +28,31 @@ pub struct Progress {
     pub cancel: AtomicBool,
     pub done: AtomicU64,
     pub total: AtomicU64,
+    pub journal: AtomicBool,
+    pub mft: AtomicBool,
+    pub directory_only: AtomicBool,
+    pub sorting: AtomicBool,
+    pub(crate) limited: AtomicBool,
     building: Mutex<Weak<Mutex<Index>>>,
 }
+
+// Leave headroom for Windows and other applications even when the page
+// file can still expand. Bound heap growth independently of this check.
+pub fn headroom(bytes: usize) -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: m is initialized and uses the expected size.
+    unsafe {
+        GlobalMemoryStatusEx(&mut m) != 0
+            && m.ullAvailPhys.min(m.ullAvailPageFile) > (bytes as u64).saturating_add(768 << 20)
+    }
+}
+
+pub(crate) const LIMIT: &str = "Indexing stopped to limit memory use. Try a smaller folder.";
+pub(crate) const MAX_ITEMS: usize = 10_000_000;
 
 impl Progress {
     // Clone at a directory boundary, then release the writer before computing
@@ -37,7 +61,8 @@ impl Progress {
         let tree = self.building.lock().unwrap().upgrade()?;
         let mut snapshot = {
             let index = tree.lock().unwrap();
-            if self.cancel.load(Relaxed) || index.capacity_hint().0 == 0 {
+            let (n, names) = index.capacity_hint();
+            if self.cancel.load(Relaxed) || n == 0 || n > 3_000_000 || !headroom(n * 80 + names) {
                 return None;
             }
             index.clone()
@@ -69,6 +94,7 @@ pub fn fixed(root: &Path) -> bool {
     })
 }
 
+#[cfg(test)]
 pub fn scan(root: PathBuf, progress: &Progress) -> Result<Index> {
     scan_with_hint(root, progress, (0, 0))
 }
@@ -78,17 +104,28 @@ pub fn scan_with_hint(root: PathBuf, progress: &Progress, hint: (usize, usize)) 
         root.is_absolute() && fs::metadata(&root)?.is_dir(),
         "Select a directory or drive"
     );
-    let mut index = if is_drive(&root) {
-        raw_volume(&root, progress).or_else(|_| {
-            ensure!(!progress.cancel.load(Relaxed), "Scan cancelled");
-            progress.total.store(0, Relaxed);
-            progress.done.store(0, Relaxed);
-            walk(root, progress, hint)
-        })?
-    } else {
-        walk(root, progress, hint)?
-    };
+    ensure!(headroom(hint.0 * 80 + hint.1), LIMIT);
+    let mut index =
+        if is_drive(&root) && crate::admin::elevated() && !progress.directory_only.load(Relaxed) {
+            progress.mft.store(true, Relaxed);
+            let result = raw_volume(&root, progress);
+            progress.mft.store(false, Relaxed);
+            result?
+        } else {
+            let cursor = if !crate::admin::elevated() && fixed(&root) {
+                crate::journal::cursor(&root)
+            } else {
+                None
+            };
+            let mut tree = walk(root, progress, hint)?;
+            if cursor.is_some() && tree.has_references() {
+                tree.cursor = cursor
+            }
+            tree
+        };
     ensure!(!progress.cancel.load(Relaxed), "Scan cancelled");
+    ensure!(headroom(index.capacity_hint().0 * 20), LIMIT);
+    progress.sorting.store(true, Relaxed);
     index.finish();
     Ok(index)
 }
@@ -102,6 +139,7 @@ fn raw_volume(root: &Path, progress: &Progress) -> Result<Index> {
             ..Default::default()
         },
     )?;
+    ensure!(!progress.cancel.load(Relaxed), "Scan cancelled");
     let mut sector = [0; 4096];
     read_at(&device, 0, &mut sector)?;
     let boot = BootSector::parse(&sector)?;
@@ -116,23 +154,31 @@ fn raw_volume(root: &Path, progress: &Progress) -> Result<Index> {
 }
 
 fn read_mft<S: ReadAt>(root: &Path, mft: &Mft<S>, progress: &Progress) -> Result<Index> {
-    let threads = rayon::current_num_threads().min(8);
+    let threads = rayon::current_num_threads().min(3);
+    let slots = mft.records() as usize;
+    ensure!(slots <= MAX_ITEMS && headroom(slots * 384), LIMIT);
     progress.total.store(mft.records(), Relaxed);
     let scan = Scan::new(mft)
         .threads(threads)
         .chunk_bytes(2 << 20)
         .progress(&progress.done)
         .cancel(&progress.cancel);
+    ensure!(!progress.cancel.load(Relaxed), "Scan cancelled");
     let usage = Usage::scan(&scan, mft.records(), PathPolicy::LIVE)?;
     ensure!(!progress.cancel.load(Relaxed), "Scan cancelled");
     let root_dir = usage
         .index
         .directory(5)
         .ok_or_else(|| anyhow::anyhow!("Missing NTFS root"))?;
+    ensure!(headroom(slots * 64), LIMIT);
     let (offsets, members) = group(&usage.parents(threads), usage.index.len());
     let mut stack = vec![(0, root_dir)];
     let mut seen = vec![false; usage.index.len()];
     let mut tree = Index::new(root.to_owned());
+    ensure!(
+        members.len() <= MAX_ITEMS && headroom(members.len() * 110),
+        LIMIT
+    );
     tree.reserve_entries(members.len());
     tree.mft = true;
     while let Some((parent, d)) = stack.pop() {
@@ -142,6 +188,13 @@ fn read_mft<S: ReadAt>(root: &Path, mft: &Mft<S>, progress: &Progress) -> Result
             continue;
         }
         for &id in &members[offsets[dir] as usize..offsets[dir + 1] as usize] {
+            if tree.next_id().is_multiple_of(16384) {
+                ensure!(!progress.cancel.load(Relaxed), "Scan cancelled");
+                ensure!(
+                    headroom(128 << 20) && tree.capacity_hint().1 <= 384 << 20,
+                    LIMIT
+                );
+            }
             let Some((entry, name)) = usage.entry(id) else {
                 continue;
             };
@@ -183,19 +236,20 @@ pub(crate) fn walk(root: PathBuf, progress: &Progress, hint: (usize, usize)) -> 
     // Rayon's global pool, especially on a cold drive.
     static READERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon::current_num_threads().min(16))
+            .num_threads(rayon::current_num_threads().min(6))
             .thread_name(|i| format!("Tree directory {i}"))
             .build()
             .expect("directory workers")
     });
-    let entries = fs::read_dir(&root)?;
-    let mut index = Index::new(root);
+    let entries = entries::read(&root, progress)?;
+    let mut index = Index::new(root.clone());
+    index.set_reference(0, entries::reference(&root).unwrap_or_default());
     index.reserve_snapshot(hint);
     let tree = Arc::new(Mutex::new(index));
     *progress.building.lock().unwrap() = Arc::downgrade(&tree);
-    READERS.scope(|scope| visit(scope, &tree, entries, 0, progress));
-    // A preview may still hold the Arc. Take the final index without waiting
-    // for its independent sort or leaving a partial result in Progress.
+    READERS.scope(|scope| visit(scope, &tree, root, entries, 0, progress));
+    ensure!(!progress.limited.load(Relaxed), LIMIT);
+    ensure!(!progress.cancel.load(Relaxed), "Cancelled");
     let built = std::mem::take(&mut *tree.lock().unwrap());
     Ok(built)
 }
@@ -203,58 +257,48 @@ pub(crate) fn walk(root: PathBuf, progress: &Progress, hint: (usize, usize)) -> 
 fn visit<'s>(
     scope: &rayon::Scope<'s>,
     tree: &'s Mutex<Index>,
-    entries: fs::ReadDir,
+    path: PathBuf,
+    (batch, skipped): (Vec<entries::Entry>, u64),
     parent: Id,
     progress: &'s Progress,
 ) {
-    let mut batch = Vec::new();
-    let mut skipped = 0;
-    for entry in entries {
-        if progress.cancel.load(Relaxed) {
-            return;
-        }
-        let Ok(entry) = entry else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(name) = entry.file_name().into_string() else {
-            skipped += 1;
-            continue;
-        };
-        if reparse(&meta) || !valid_name(&name) {
-            skipped += 1;
-            continue;
-        }
-        batch.push((name, meta.is_dir().then(|| entry.path()), meta.len()));
-    }
-    if batch.is_empty() && skipped == 0 {
+    if progress.cancel.load(Relaxed) || progress.limited.load(Relaxed) {
         return;
     }
     let first = {
         let mut index = tree.lock().unwrap();
+        let (n, names) = index.capacity_hint();
+        if n + batch.len() > MAX_ITEMS
+            || names + batch.iter().map(|e| e.name.len()).sum::<usize>() > 384 << 20
+            || (n / 16384 != (n + batch.len()) / 16384 && !headroom(192 << 20))
+        {
+            progress.limited.store(true, Relaxed);
+            return;
+        }
         index.skipped += skipped;
         progress.done.fetch_add(batch.len() as u64, Relaxed);
         let first = index.next_id();
-        for (name, path, size) in &batch {
-            index.add(parent, name, path.is_some(), *size);
+        for entry in &batch {
+            let id = index.add(parent, &entry.name, entry.dir, entry.size);
+            index.set_reference(id, entry.frn);
         }
         first
     };
-    // Each batch has contiguous IDs. Release all temporary name buffers
-    // outside the critical section and avoid a second queue of paths.
-    for (offset, (_, path, _)) in batch.into_iter().enumerate() {
-        let Some(path) = path else { continue };
+    for (offset, entry) in batch.into_iter().enumerate() {
+        if !entry.dir {
+            continue;
+        }
         let id = first + offset as Id;
+        let child = path.join(entry.name);
         scope.spawn(move |scope| {
-            if progress.cancel.load(Relaxed) {
+            if progress.cancel.load(Relaxed) || progress.limited.load(Relaxed) {
                 return;
             }
-            match fs::read_dir(path) {
-                Ok(entries) => visit(scope, tree, entries, id, progress),
+            match entries::read(&child, progress) {
+                Ok(items) => visit(scope, tree, child, items, id, progress),
+                Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                    progress.limited.store(true, Relaxed)
+                }
                 Err(_) => tree.lock().unwrap().skipped += 1,
             }
         });

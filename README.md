@@ -58,9 +58,9 @@ To inspect one folder from PowerShell, use the explicit path to the executable. 
 
 ### Does Tree scan the whole drive every time?
 
-With **Close to system tray** enabled, reopening Tree restores the running window and its index. After a full exit, Tree can display a saved index while it checks the entire location in the background. If no snapshot is available, you can start browsing partial results during a long directory scan. Deletion stays disabled until verification succeeds.
+On supported NTFS drives, Tree uses the Windows change journal to catch up after a full exit. Look for **NTFS · USN**. The first scan after upgrading from 0.1 builds a new index. Future launches check affected folders and new branches. If journal history has expired, press **F5** for a full scan. Other drives may need a full check.
 
-On a test drive with 2.95 million entries, the scanner returned partial results in 2.07 seconds and finished in 7.58 seconds. Loading a saved snapshot took 0.42 seconds. These are medians from three runs with warm filesystem caches, excluding app startup. [Read the benchmark and limitations](BENCHMARK.md).
+With **Close to system tray** enabled, reopening Tree restores the running window and its index. You can browse partial results during long directory scans. Deletion stays disabled until verification succeeds. See the [user guide](GUIDE.md#indexing-and-background-use) and [earlier benchmarks](BENCHMARK.md).
 
 ### Does Tree track changes in real time?
 
@@ -68,11 +68,11 @@ On fixed drives in a regular user session, Tree batches Windows file notificatio
 
 ### Where does Tree store my data?
 
-The index contains file and folder names, sizes, hierarchy and root identity. It is stored unencrypted under `%LOCALAPPDATA%\Tree\Index`. Turn off **Save index locally** to clear it. Portable and installed copies share settings and snapshots. Tree does not upload your index.
+The index contains file and folder names, sizes, hierarchy, root identity, file references and the saved journal position. It is stored unencrypted under `%LOCALAPPDATA%\Tree\Index`. Turn off **Save index locally** to clear it. Portable and installed copies share settings and snapshots. Tree does not upload your index.
 
 ### Do I need administrator rights?
 
-No. For a whole NTFS volume, **Restart as administrator** lets Tree try reading the Master File Table directly. Elevated sessions skip the regular cache and live watcher. Administrator permissions also apply to deletion.
+No. For a whole NTFS volume, stop the current scan, choose **Restart as administrator**, then select **Read MFT** to read the Master File Table directly. Elevated sessions skip the regular cache and live watcher. Administrator permissions also apply to deletion.
 
 ### Why do the totals differ from Windows?
 

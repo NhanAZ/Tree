@@ -12,6 +12,7 @@ pub type Id = u32;
 #[derive(Clone, Default)]
 pub struct Node {
     pub bytes: u64,
+    pub frn: u64,
     pub files: u32,
     pub folders: u32,
     pub parent: Id,
@@ -31,6 +32,7 @@ pub struct Index {
     ranked: Vec<Id>,
     pub skipped: u64,
     pub mft: bool,
+    pub cursor: Option<crate::journal::Cursor>,
 }
 
 impl Index {
@@ -110,6 +112,14 @@ impl Index {
         });
         self.names.push_str(name);
         id
+    }
+
+    pub fn has_references(&self) -> bool {
+        self.nodes.iter().all(|n| n.frn != 0)
+    }
+
+    pub fn set_reference(&mut self, id: Id, frn: u64) {
+        self.nodes[id as usize].frn = frn;
     }
 
     pub fn finish(&mut self) {

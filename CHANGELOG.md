@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (unreleased)
+
+- Use the NTFS change journal to reconcile a saved index after a full exit. Older snapshots need one directory scan to acquire file references.
+- Stop automatic full-drive retries when live notifications overflow. Limit reader concurrency and check memory before large allocations.
+- Wait for an explicit scan choice after elevation and show regular-session preferences in administrator mode.
+- Update Windows Setup with the Tree Palm icon, installation options and a consistent finish page.
 
 - Browse and search partial results while a long directory scan runs. Stop a refresh without losing the read-only view.
 - Sort folder contents in parallel and reduce random memory access when ranking large indexes.

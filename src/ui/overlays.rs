@@ -66,7 +66,9 @@ impl Tree {
         let total = self.progress.total.load(Relaxed);
         let running = self.scanning;
         let cancelled = self.error.as_deref() == Some("Scan cancelled");
-        let glyph = if cancelled {
+        let glyph = if self.admin_ready {
+            "shield-check"
+        } else if cancelled {
             "circle-stop"
         } else {
             "triangle-alert"
@@ -97,7 +99,17 @@ impl Tree {
                     .gap(px(5.))
                     .max_w(relative(0.85))
                     .child(semibold().text_size(px(22.)).child(if running {
-                        "Scanning storage"
+                        if self.progress.sorting.load(Relaxed) {
+                            "Sorting results"
+                        } else if self.progress.mft.load(Relaxed) && total == 0 {
+                            "Opening NTFS metadata"
+                        } else if self.progress.mft.load(Relaxed) {
+                            "Reading the Master File Table"
+                        } else {
+                            "Scanning storage"
+                        }
+                    } else if self.admin_ready {
+                        "Administrator session ready"
                     } else if cancelled {
                         "Scan cancelled"
                     } else {
@@ -125,7 +137,9 @@ impl Tree {
                                     .justify_between()
                                     .text_size(px(12.))
                                     .text_color(rgb(c.muted))
-                                    .child(if total == 0 {
+                                    .child(if total == 0 && self.progress.mft.load(Relaxed) {
+                                        "Preparing MFT…".to_string()
+                                    } else if total == 0 {
                                         format!("{} items found", count(done))
                                     } else {
                                         format!("{} of {} MFT records", count(done), count(total))
@@ -145,7 +159,12 @@ impl Tree {
                     )
                 },
                 |s| {
-                    s.when(!cancelled, |s| {
+                    s.when(self.admin_ready, |s| {
+                        s.child(div().text_color(rgb(c.muted)).child(
+                            "Choose how to scan this location. The regular index stays separate.",
+                        ))
+                    })
+                    .when(!cancelled && !self.admin_ready, |s| {
                         s.child(
                             div()
                                 .max_w(relative(0.8))
@@ -161,12 +180,35 @@ impl Tree {
                                     .outline()
                                     .on_click(cx.listener(|this, _, _, cx| this.pick(cx))),
                             )
+                            .when(self.elevated && scan::is_drive(&self.root), |s| {
+                                s.child(
+                                    button("folders-only", "Scan folders", c.secondary)
+                                        .outline()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.directory_only = true;
+                                            this.start(this.root.clone(), cx)
+                                        })),
+                                )
+                            })
                             .child(
-                                button("retry", "Scan again", c.primary.foreground)
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                button(
+                                    "retry",
+                                    if self.elevated && scan::is_drive(&self.root) {
+                                        "Read MFT"
+                                    } else if self.admin_ready {
+                                        "Scan folder"
+                                    } else {
+                                        "Scan again"
+                                    },
+                                    c.primary.foreground,
+                                )
+                                .primary()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.directory_only = false;
                                         this.start(this.root.clone(), cx)
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                 },
@@ -180,6 +222,10 @@ impl Tree {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.elevated,
+            "Open a regular window to change these settings"
+        );
         match key {
             "Cache" => {
                 theme::set_preference(key, on)?;
@@ -242,15 +288,16 @@ impl Tree {
                         this.apply_colors(window,cx);
                     })))))
             .child(separator(c))
-            .when(!self.elevated, |s|s
+            .when(self.elevated,|s|s.child(div().text_size(px(12.)).text_color(rgb(c.muted))
+                .child("These preferences apply to regular windows. Administrator scans stay separate and run only in the foreground.")))
                 .children([
                     ("Cache","Save index locally", self.cache_enabled,"Open the saved index while Tree checks for changes. Turn off to clear saved indexes."),
                     ("Live","Live updates",self.live,"Follow changes on fixed drives while Tree is running."),
-                    ("Tray","Close to system tray",self.tray,"Keep Tree in memory. Right-click the tray icon to exit."),
+                    ("Tray","Close to system tray",if self.elevated {theme::preference("Tray",false)} else {self.tray},"Keep Tree in memory. Right-click the tray icon to exit."),
                     ("Startup","Start with Windows",self.startup,"Start in the tray at sign-in. This also enables close to tray."),
                 ].map(|(key,label,value,hint)|{
                     line().w_full().justify_between().child(label)
-                        .child(Switch::new(key).small().checked(value).tooltip(hint)
+                        .child(Switch::new(key).small().checked(value).disabled(self.elevated).tooltip(hint)
                             .on_click(cx.listener(move |this,on:&bool,w,cx|{
                                 if let Err(e)=this.setting(key,*on,w,cx){
                                     this.notice=Some(format!("Could not change setting. {e}"));
@@ -258,11 +305,11 @@ impl Tree {
                                 cx.notify();
                             })))
                 }))
-                .child(separator(c)))
+                .child(separator(c))
             .child(stack().gap(px(6.)).child(line().gap(px(7.)).child(icon("shield-check",16.,c.secondary)).child(semibold().child("Administrator access")))
-                .child(div().text_size(px(12.5)).text_color(rgb(c.muted)).child("Scan NTFS drives using the Master File Table. Administrator access also applies to deletion.")))
+                .child(div().text_size(px(12.5)).text_color(rgb(c.muted)).child(if self.elevated {"Deletion uses administrator permissions. Open Tree normally to use the saved index."} else if self.scanning || self.refreshing {"Finish or stop this scan before switching to administrator mode."}else{"Choose a scan method after approval. Deletion also runs as administrator."})))
             .when_else(self.elevated,|s|s.child(line().gap(px(7.)).text_color(rgb(c.secondary)).child(icon("check",16.,c.good)).child("Running as administrator")),
-                |s|s.child(button("restart","Restart as administrator",c.secondary).outline().on_click(cx.listener(|this,_,w,cx|this.restart_as_admin(w,cx)))))
+                |s|s.child(button("restart","Restart as administrator",c.secondary).outline().disabled(self.scanning || self.refreshing).on_click(cx.listener(|this,_,w,cx|this.restart_as_admin(w,cx)))))
     }
 
     fn locations(&self, cx: &mut Context<Self>) -> Div {

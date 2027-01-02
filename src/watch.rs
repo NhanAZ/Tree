@@ -1,5 +1,5 @@
 //! One outstanding read per watched root. Bound memory during a burst. A lost
-//! notification means we must reconcile with a complete directory walk.
+//! notification requires journal replay or a user-requested full scan.
 use std::{
     collections::HashSet,
     fs::OpenOptions,
@@ -92,9 +92,12 @@ impl Watch {
             pending: pending.clone(),
             stop: stop.clone(),
         };
+        // Close the gap between journal replay and live notifications.
+        let (armed, ready) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("Tree changes".into())
             .spawn(move || {
+                let mut armed = Some(armed);
                 let excluded = crate::index::cache::directory();
                 let handle = file.as_raw_handle();
                 let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -120,6 +123,9 @@ impl Watch {
                         ) == 0
                         {
                             break;
+                        }
+                        if let Some(sender) = armed.take() {
+                            let _ = sender.send(());
                         }
                         loop {
                             if GetOverlappedResultEx(handle, &op, &mut size, 500, 0) != 0 {
@@ -147,6 +153,9 @@ impl Watch {
                 }
                 pending.lock().unwrap().stopped = true;
             })?;
+        ready
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| std::io::Error::other("Notification setup failed"))?;
         Ok(watch)
     }
 

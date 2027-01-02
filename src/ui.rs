@@ -216,14 +216,17 @@ impl Tree {
                     .when(self.scanning || self.error.is_some(), |s| {
                         s.child(self.search_field(false, window, cx).w(relative(0.46)))
                     })
-                    .when(!self.scanning && !self.refreshing, |s| {
-                        s.child(tool("rescan", "refresh-cw", "Rescan  ·  F5").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                this.rescan(cx);
-                            }),
-                        ))
-                    })
+                    .when(
+                        !self.admin_ready && !self.scanning && !self.refreshing,
+                        |s| {
+                            s.child(tool("rescan", "refresh-cw", "Rescan  ·  F5").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    this.rescan(cx);
+                                }),
+                            ))
+                        },
+                    )
                     .child(
                         tool("preferences", "settings-2", "Preferences").on_click(cx.listener(
                             |this, _, window, cx| this.show_menu(Menu::Settings, window, cx),
@@ -388,7 +391,7 @@ impl Tree {
 
     fn status(&self, cx: &mut Context<Self>) -> Div {
         let c = self.colors;
-        let ready = !self.scanning && self.error.is_none();
+        let ready = !self.admin_ready && !self.scanning && self.error.is_none();
         line()
             .flex_none()
             .h(px(STATUS_HEIGHT))
@@ -416,8 +419,10 @@ impl Tree {
                             "Partial results · Scanning…"
                         } else if self.partial {
                             "Partial results · Read only"
+                        } else if self.refreshing && self.progress.journal.load(Relaxed) {
+                            "Checking NTFS changes…"
                         } else if self.refreshing {
-                            "Cached · Refreshing…"
+                            "Refreshing…"
                         } else if self.cached {
                             "Cached · Offline"
                         } else if self.watching {
@@ -428,7 +433,18 @@ impl Tree {
                 )
                 .child(div().w(px(1.)).h(px(13.)).bg(rgb(c.outline)))
                 .child(if self.refreshing {
-                    format!("{} items checked", count(self.progress.done.load(Relaxed)))
+                    if self.progress.journal.load(Relaxed) {
+                        format!(
+                            "{} journal records",
+                            count(self.progress.done.load(Relaxed))
+                        )
+                    } else if self.progress.mft.load(Relaxed) {
+                        "Reading MFT…".to_string()
+                    } else {
+                        format!("{} items checked", count(self.progress.done.load(Relaxed)))
+                    }
+                } else if self.journal_used {
+                    "NTFS · USN".to_string()
                 } else if self.index.mft {
                     "NTFS · MFT".to_string()
                 } else {
@@ -463,7 +479,9 @@ impl Tree {
                 })
             })
             .when(!ready, |s| {
-                s.child(if self.scanning && self.progress.total.load(Relaxed) > 0 {
+                s.child(if self.admin_ready {
+                    "Ready"
+                } else if self.scanning && self.progress.mft.load(Relaxed) {
                     "Scanning NTFS · MFT…"
                 } else if self.scanning {
                     "Scanning folders…"
@@ -477,7 +495,11 @@ impl Tree {
                     .child("Administrator")
             })
             .when(
-                !self.elevated && scan::is_drive(&self.root) && !self.index.mft && !self.refreshing,
+                !self.elevated
+                    && scan::is_drive(&self.root)
+                    && !self.index.mft
+                    && !self.refreshing
+                    && !self.scanning,
                 |s| {
                     s.child(
                         line()
@@ -501,7 +523,7 @@ impl Tree {
 impl Render for Tree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.colors;
-        let ready = !self.scanning && self.error.is_none();
+        let ready = !self.admin_ready && !self.scanning && self.error.is_none();
         let size = window.viewport_size();
         let width = f32::from(size.width);
         let side = if self.sidebar {

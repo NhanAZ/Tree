@@ -1,5 +1,5 @@
 # Run in a Visual Studio developer PowerShell session with the Windows SDK.
-param([string]$MakeNsis = 'makensis.exe')
+param([string]$MakeNsis = 'makensis.exe', [string]$OutputDirectory = 'dist')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $env:CARGO_TARGET_DIR = Join-Path $PWD 'target\public'
@@ -13,14 +13,14 @@ $version = (Get-Item $app).VersionInfo.ProductVersion
 $manifest = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"').Matches.Groups[1].Value
 if (!$version -or $version -ne $manifest) { throw 'Update the Windows version resource to match Cargo.toml' }
 $bundle = Join-Path $PWD 'target\bundle'
-$dist = Join-Path $PWD 'dist'
+$dist = [IO.Path]::GetFullPath($OutputDirectory, $PWD.Path)
 New-Item -ItemType Directory -Force -Path $bundle, $dist, "$bundle\licenses" | Out-Null
 $files = @('GUIDE.md','SECURITY.md','LICENSE','NOTICE.md')
 Copy-Item -LiteralPath $app -Destination "$bundle\tree.exe"
 Copy-Item -LiteralPath $files -Destination $bundle
 Copy-Item -LiteralPath 'licenses\LICENSE-APACHE','licenses\LICENSE-LUCIDE' -Destination "$bundle\licenses"
 & "$PSScriptRoot\New-Notices.ps1" -Destination "$bundle\THIRD-PARTY-NOTICES.txt"
-& $MakeNsis /V2 "/DAPPVERSION=$version" 'installer\Tree.nsi'
+& $MakeNsis /V2 "/DAPPVERSION=$version" "/DDISTDIR=$dist" 'installer\Tree.nsi'
 if ($LASTEXITCODE) { throw 'NSIS failed' }
 $zip = "$dist\Tree-Portable-Windows-x64.zip"
 $setup = "$dist\Tree-Setup-Windows-x64.exe"

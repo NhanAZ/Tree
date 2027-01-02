@@ -11,7 +11,18 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 
-const MAGIC: &[u8] = b"TREEIDX1";
+#[derive(Debug)]
+pub(crate) struct MemoryLimit;
+
+impl std::fmt::Display for MemoryLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::scan::LIMIT)
+    }
+}
+impl std::error::Error for MemoryLimit {}
+
+const MAGIC: &[u8] = b"TREEIDX2";
+const LEGACY: &[u8] = b"TREEIDX1";
 const LIMIT: usize = 512 << 20;
 const MAX_ENTRIES: usize = 10_000_000;
 
@@ -74,11 +85,11 @@ fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<
     let totals = index.node(0);
     let n = totals.files as usize + totals.folders as usize;
     ensure!(
-        !index.mft && n <= MAX_ENTRIES && n * 14 + index.names.len() + root.len() + 40 <= LIMIT,
+        !index.mft && n <= MAX_ENTRIES && n * 22 + index.names.len() + root.len() + 64 <= LIMIT,
         "Snapshot too large or privileged"
     );
     const BLOCK: usize = 1024 * 1024;
-    let mut data = Vec::with_capacity(BLOCK + 65536 + 14);
+    let mut data = Vec::with_capacity(BLOCK + 65536 + 22);
     let mut crc = crc32fast::Hasher::new();
     data.extend(MAGIC);
     data.extend(identity(&index.root)?);
@@ -86,6 +97,10 @@ fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<
     data.extend(root);
     data.extend(index.skipped.to_le_bytes());
     data.extend((n as u32).to_le_bytes());
+    let cursor = index.cursor.filter(|_| index.has_references());
+    data.extend(cursor.map_or(0, |c| c.journal).to_le_bytes());
+    data.extend(cursor.map_or(0, |c| c.next).to_le_bytes());
+    data.extend(index.node(0).frn.to_le_bytes());
     // Deletion leaves holes to preserve UI IDs. Omit them on disk and
     // translate surviving parents to the compact numbering used by decode.
     let mut remap = (index.nodes.len() != n + 1).then(|| vec![0u32; index.nodes.len()]);
@@ -102,6 +117,7 @@ fn encode(index: &Index, mut output: impl Write, cancel: &AtomicBool) -> Result<
             node.parent
         };
         data.extend((parent | ((node.dir as u32) << 31)).to_le_bytes());
+        data.extend(node.frn.to_le_bytes());
         data.extend(node.bytes.to_le_bytes());
         data.extend(node.len.to_le_bytes());
         data.extend(&index.names.as_bytes()[node.start..node.start + node.len as usize]);
@@ -134,8 +150,9 @@ fn decode(root: &Path, data: &[u8], cancel: &AtomicBool) -> Result<Index> {
         check == crc32fast::hash(bytes).to_le_bytes(),
         "Snapshot checksum mismatch"
     );
+    let version = take::<8>(&mut bytes)?;
     ensure!(
-        take::<8>(&mut bytes)? == MAGIC && take::<12>(&mut bytes)? == identity(root)?,
+        (version == MAGIC || version == LEGACY) && take::<12>(&mut bytes)? == identity(root)?,
         "Root changed"
     );
     let len = u32::from_le_bytes(take(&mut bytes)?) as usize;
@@ -146,18 +163,35 @@ fn decode(root: &Path, data: &[u8], cancel: &AtomicBool) -> Result<Index> {
     let mut index = Index::new(root.into());
     index.skipped = u64::from_le_bytes(take(&mut bytes)?);
     let n = u32::from_le_bytes(take(&mut bytes)?) as usize;
+    let header = if version == MAGIC {
+        let journal = u64::from_le_bytes(take(&mut bytes)?);
+        let next = i64::from_le_bytes(take(&mut bytes)?);
+        index.set_reference(0, u64::from_le_bytes(take(&mut bytes)?));
+        if journal != 0 && next > 0 {
+            index.cursor = Some(crate::journal::Cursor { journal, next });
+        }
+        22
+    } else {
+        14
+    };
     ensure!(
-        n <= MAX_ENTRIES && n * 15 <= bytes.len(),
+        n <= MAX_ENTRIES && n * (header + 1) <= bytes.len(),
         "Invalid entry count"
     );
+    ensure!(crate::scan::headroom(n * 72 + bytes.len()), MemoryLimit);
     index.nodes.reserve_exact(n);
-    index.names.reserve_exact(bytes.len() - n * 14);
+    index.names.reserve_exact(bytes.len() - n * header);
     for i in 1..=n {
         if i.is_multiple_of(4096) {
             ensure!(!cancel.load(Relaxed), "Cancelled");
         }
         let tag = u32::from_le_bytes(take(&mut bytes)?);
         let parent = tag & 0x7fff_ffff;
+        let frn = if version == MAGIC {
+            u64::from_le_bytes(take(&mut bytes)?)
+        } else {
+            0
+        };
         let size = u64::from_le_bytes(take(&mut bytes)?);
         let len = u16::from_le_bytes(take(&mut bytes)?) as usize;
         let name = std::str::from_utf8(bytes.split_off(..len).context("Incomplete name")?)?;
@@ -167,9 +201,14 @@ fn decode(root: &Path, data: &[u8], cancel: &AtomicBool) -> Result<Index> {
             dir.dir && (dir.count == 0 || dir.first + dir.count == i as Id),
             "Invalid directory"
         );
-        index.add(parent, name, tag >> 31 != 0, size);
+        let id = index.add(parent, name, tag >> 31 != 0, size);
+        index.set_reference(id, frn);
     }
     ensure!(bytes.is_empty(), "Unexpected trailing data");
+    ensure!(
+        index.cursor.is_none() || index.has_references(),
+        "Missing NTFS identity"
+    );
     index.finish();
     Ok(index)
 }
@@ -179,6 +218,7 @@ pub fn load(root: &Path, path: &Path, cancel: &AtomicBool) -> Result<Index> {
     let f = fs::File::open(path)?;
     let len = f.metadata()?.len();
     ensure!(len <= LIMIT as u64, "Snapshot too large");
+    ensure!(crate::scan::headroom(len as usize), MemoryLimit);
     let mut data = Vec::with_capacity(len as usize);
     f.take(LIMIT as u64 + 1).read_to_end(&mut data)?;
     decode(root, &data, cancel)
@@ -197,6 +237,27 @@ pub fn save(index: &Index, path: &Path, cancel: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_snapshot_is_preview_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let encoded = root.as_os_str().as_encoded_bytes();
+        let mut data = LEGACY.to_vec();
+        data.extend(identity(root)?);
+        data.extend((encoded.len() as u32).to_le_bytes());
+        data.extend(encoded);
+        data.extend(0u64.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(9u64.to_le_bytes());
+        data.extend(4u16.to_le_bytes());
+        data.extend(b"test");
+        data.extend(crc32fast::hash(&data).to_le_bytes());
+        let old = decode(root, &data, &AtomicBool::new(false))?;
+        assert_eq!(old.node(0).bytes, 9);
+        assert!(old.cursor.is_none());
+        Ok(())
+    }
     #[test]
     fn deleted_subtrees_are_absent_after_relaunch() -> Result<()> {
         let tmp = tempfile::tempdir()?;

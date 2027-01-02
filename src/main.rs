@@ -7,6 +7,7 @@ mod icons;
 mod index;
 mod indexing;
 mod input;
+mod journal;
 mod scan;
 mod scrollbar;
 mod shadcn;
@@ -48,6 +49,8 @@ struct Tree {
     theme: theme::Theme,
     colors: &'static theme::Colors,
     elevated: bool,
+    admin_ready: bool,
+    directory_only: bool,
     active: bool,
     restarting: bool,
     focus: FocusHandle,
@@ -74,6 +77,7 @@ struct Tree {
     progress: Arc<Progress>,
     scanning: bool,
     partial: bool,
+    journal_used: bool,
     cached: bool,
     refreshing: bool,
     watching: bool,
@@ -142,6 +146,8 @@ impl Tree {
             theme,
             colors,
             elevated,
+            admin_ready: elevated,
+            directory_only: false,
             active: !background,
             tray,
             startup: tray::startup(),
@@ -170,6 +176,7 @@ impl Tree {
             progress: Arc::default(),
             scanning: false,
             partial: false,
+            journal_used: false,
             cached: false,
             refreshing: false,
             watching: false,
@@ -183,7 +190,9 @@ impl Tree {
             error: None,
             notice: None,
         };
-        view.start(root, cx);
+        if !elevated {
+            view.start(root, cx);
+        }
         view
     }
 
@@ -203,6 +212,7 @@ impl Tree {
         }
         self.menu = None;
         self.confirmation = None;
+        self.admin_ready = false;
         self.error = None;
         self.hovered = None;
         self.progress.cancel.store(true, Relaxed);
@@ -302,7 +312,7 @@ impl Tree {
             self.scroll = UniformListScrollHandle::new();
         }
         self.drag = None;
-        if self.scanning || self.error.is_some() {
+        if self.admin_ready || self.scanning || self.error.is_some() {
             return;
         }
         if self.mapping() {
@@ -527,7 +537,7 @@ impl Tree {
             return;
         } else if k.modifiers.control && k.key == "f" {
             self.input.focus_handle(cx).focus(window);
-        } else if k.key == "f5" {
+        } else if k.key == "f5" && !self.admin_ready {
             self.rescan(cx);
         } else if self.mapping() && !self.scanning && self.error.is_none() {
             if self.input.focus_handle(cx).is_focused(window) {
@@ -591,6 +601,14 @@ impl Tree {
 }
 
 fn main() {
+    // Leave scheduler capacity for the desktop during sorts and searches.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(
+            std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .min(6),
+        )
+        .build_global();
     let arg = std::env::args_os().nth(1);
     let background = arg.as_deref() == Some(std::ffi::OsStr::new("--tray")) && !admin::elevated();
     if (background || arg.is_none()) && !admin::elevated() && tray::reopen(background) {

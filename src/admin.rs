@@ -55,7 +55,18 @@ fn launch(root: &Path) -> Result<()> {
 
 impl Tree {
     pub fn restart_as_admin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.elevated || self.deleting.is_some() || self.restarting {
+        if self.elevated
+            || self.deleting.is_some()
+            || self.restarting
+            || self.scanning
+            || self.refreshing
+            || self.confirmation.is_some()
+        {
+            return;
+        }
+        if crate::indexing::busy() {
+            self.notice = Some("Wait for the current disk operation to finish.".into());
+            cx.notify();
             return;
         }
         self.menu = None;
@@ -77,6 +88,7 @@ impl Tree {
                     this.restarting = false;
                     match result {
                         Ok(()) => {
+                            this.session.store(true, Relaxed);
                             this.progress.cancel.store(true, Relaxed);
                             this.search_token.store(true, Relaxed);
                             window.remove_window();
