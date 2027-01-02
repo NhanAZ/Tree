@@ -1,4 +1,21 @@
+use crate::scan::{MAX_ITEMS, headroom};
+use anyhow::{Result, ensure};
+use cache::MemoryLimit;
 use rayon::prelude::*;
+
+const MAX_NAMES: usize = 384 << 20;
+
+// Grow in bounded steps. An allocator may need room for both the old
+// allocation and its replacement until it finishes copying.
+fn target(len: usize, extra: usize, capacity: usize, limit: usize, step: usize) -> Result<usize> {
+    ensure!(extra <= limit.saturating_sub(len), MemoryLimit);
+    let needed = len + extra;
+    if needed <= capacity {
+        return Ok(capacity);
+    }
+    Ok(needed.max(capacity + (capacity / 4).max(step)).min(limit))
+}
+
 pub mod cache;
 mod update;
 use std::{
@@ -23,7 +40,7 @@ pub struct Node {
     pub dir: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Index {
     pub root: PathBuf,
     nodes: Vec<Node>,
@@ -47,11 +64,48 @@ impl Index {
         }
     }
 
-    // The MFT already tells us how many names it contains. Avoid growing
-    // a multi-million-entry arena while the raw scan is still resident.
-    pub fn reserve_entries(&mut self, count: usize) {
-        self.nodes.reserve_exact(count);
-        self.names.reserve_exact(count.saturating_mul(24));
+    pub fn reserve_batch(&mut self, entries: usize, names: usize) -> Result<()> {
+        let nodes = target(
+            self.nodes.len(),
+            entries,
+            self.nodes.capacity(),
+            MAX_ITEMS + 1,
+            4096,
+        )?;
+        let bytes = target(
+            self.names.len(),
+            names,
+            self.names.capacity(),
+            MAX_NAMES,
+            128 << 10,
+        )?;
+        if nodes > self.nodes.capacity() {
+            ensure!(headroom(nodes * size_of::<Node>()), MemoryLimit);
+            self.nodes
+                .try_reserve_exact(nodes - self.nodes.len())
+                .map_err(|_| MemoryLimit)?;
+        }
+        if bytes > self.names.capacity() {
+            ensure!(headroom(bytes), MemoryLimit);
+            self.names
+                .try_reserve_exact(bytes - self.names.len())
+                .map_err(|_| MemoryLimit)?;
+        }
+        Ok(())
+    }
+
+    pub fn preview(&self, cancel: &AtomicBool) -> Result<Self> {
+        let (n, names) = self.capacity_hint();
+        let peak = n * (size_of::<Node>() + 16) + names;
+        ensure!(n != 0 && peak <= 128 << 20 && headroom(peak), MemoryLimit);
+        ensure!(!cancel.load(Relaxed), "Cancelled");
+        let mut copy = Self::new(self.root.clone());
+        copy.reserve_batch(n, names)?;
+        copy.nodes.clear();
+        copy.nodes.extend_from_slice(&self.nodes);
+        copy.names.push_str(&self.names);
+        copy.skipped = self.skipped;
+        Ok(copy)
     }
 
     pub fn capacity_hint(&self) -> (usize, usize) {
@@ -62,10 +116,12 @@ impl Index {
         Id::try_from(self.nodes.len()).expect("Too many entries")
     }
 
-    pub fn reserve_snapshot(&mut self, (entries, names): (usize, usize)) {
-        // Leave a little headroom for changes since the previous scan.
-        self.nodes.reserve_exact(entries + entries / 20);
-        self.names.reserve_exact(names + names / 20);
+    pub fn reserve_snapshot(&mut self, (entries, names): (usize, usize)) -> Result<()> {
+        ensure!(entries <= MAX_ITEMS && names <= MAX_NAMES, MemoryLimit);
+        self.reserve_batch(
+            (entries + entries / 20).min(MAX_ITEMS),
+            (names + names / 20).min(MAX_NAMES),
+        )
     }
 
     pub fn node(&self, id: Id) -> &Node {
@@ -122,8 +178,24 @@ impl Index {
         self.nodes[id as usize].frn = frn;
     }
 
+    #[cfg(test)]
     pub fn finish(&mut self) {
+        self.finish_checked(&AtomicBool::new(false)).unwrap()
+    }
+
+    // A cancelled builder is discarded. Never publish partial totals.
+    pub fn finish_checked(&mut self, cancel: &AtomicBool) -> Result<()> {
+        let check = || {
+            ensure!(!cancel.load(Relaxed), "Cancelled");
+            Ok::<_, anyhow::Error>(())
+        };
+        check()?;
+        let len = self.nodes.len();
+        ensure!(headroom(len * 16), MemoryLimit);
         for id in (1..self.nodes.len()).rev() {
+            if id.is_multiple_of(16384) {
+                check()?;
+            }
             let (before, current) = self.nodes.split_at_mut(id);
             let n = &current[0];
             let p = &mut before[n.parent as usize];
@@ -132,34 +204,46 @@ impl Index {
             p.folders += n.folders + u32::from(n.dir);
         }
         // Both sorts only read nodes and can run concurrently.
-        (self.order, self.ranked) = rayon::join(
+        check()?;
+        let mut order = Vec::new();
+        let mut keys = Vec::new();
+        let mut ranked = Vec::new();
+        order.try_reserve_exact(len).map_err(|_| MemoryLimit)?;
+        keys.try_reserve_exact(len - 1).map_err(|_| MemoryLimit)?;
+        ranked.try_reserve_exact(len - 1).map_err(|_| MemoryLimit)?;
+        rayon::join(
             || {
-                let mut order: Vec<_> = (0..self.nodes.len() as Id).collect();
-                self.sort_children(&mut order[1..]);
-                order
+                order.extend(0..len as Id);
+                self.sort_children(&mut order[1..], cancel);
             },
             || {
                 // Sort contiguous keys instead of repeatedly chasing IDs
                 // across the full node arena. The largest bucket includes
                 // all sizes that need more than 32 bits.
-                let mut keys: Vec<_> = (1..self.nodes.len() as Id)
-                    .map(|id| {
-                        let size = self.node(id).bytes.min(u32::MAX as u64);
-                        ((u32::MAX as u64 - size) << 32) | id as u64
-                    })
-                    .collect();
+                keys.extend((1..len as Id).map(|id| {
+                    let size = self.node(id).bytes.min(u32::MAX as u64);
+                    ((u32::MAX as u64 - size) << 32) | id as u64
+                }));
+                if cancel.load(Relaxed) {
+                    return;
+                }
                 keys.par_sort_unstable();
+                if cancel.load(Relaxed) {
+                    return;
+                }
                 let large = keys.partition_point(|&key| key <= u32::MAX as u64);
-                let mut ranked: Vec<Id> = keys.into_iter().map(|key| key as Id).collect();
+                ranked.extend(keys.into_iter().map(|key| key as Id));
                 ranked[..large].par_sort_unstable_by_key(|&id| self.rank_key(id));
-                ranked
             },
         );
+        check()?;
+        (self.order, self.ranked) = (order, ranked);
+        Ok(())
     }
 
     // Each sibling group occupies one contiguous, unsorted ID range.
     // Split only at group boundaries so workers have disjoint outputs.
-    fn sort_children(&self, mut ids: &mut [Id]) {
+    fn sort_children(&self, mut ids: &mut [Id], cancel: &AtomicBool) {
         if ids.len() >= 32_768 {
             let mid = ids[ids.len() / 2];
             let group = self.node(self.node(mid).parent);
@@ -171,11 +255,17 @@ impl Index {
             let cut = (split - ids[0]) as usize;
             if cut < ids.len() {
                 let (left, right) = ids.split_at_mut(cut);
-                rayon::join(|| self.sort_children(left), || self.sort_children(right));
+                rayon::join(
+                    || self.sort_children(left, cancel),
+                    || self.sort_children(right, cancel),
+                );
                 return;
             }
         }
         while let Some(&id) = ids.first() {
+            if cancel.load(Relaxed) {
+                return;
+            }
             let count = self.node(self.node(id).parent).count as usize;
             let (group, rest) = ids.split_at_mut(count);
             if count >= 32_768 {
@@ -280,29 +370,42 @@ impl Index {
         }
     }
 
+    #[cfg(test)]
     pub fn search(&self, text: &str, cancel: &AtomicBool) -> Vec<Id> {
+        self.try_search(text, cancel).unwrap()
+    }
+
+    pub fn try_search(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<Id>> {
         let needle = text.to_lowercase();
-        if needle.is_empty() {
-            return vec![];
+        if needle.is_empty() || cancel.load(Relaxed) {
+            return Ok(vec![]);
         }
-        let matched: Vec<bool> = (0..self.nodes.len() as Id)
-            .into_par_iter()
-            .with_min_len(4096)
-            .map(|id| {
-                if cancel.load(Relaxed) {
-                    return false;
+        // Bound parallel scratch space to one block of the existing ranking.
+        let mut rows = Vec::new();
+        for chunk in self.ranked.chunks(131072) {
+            if cancel.load(Relaxed) {
+                return Ok(Vec::new());
+            }
+            let matches: Vec<_> = chunk
+                .par_iter()
+                .with_min_len(4096)
+                .copied()
+                .filter(|&id| !cancel.load(Relaxed) && self.matches(id, &needle))
+                .collect();
+            if cancel.load(Relaxed) {
+                return Ok(Vec::new());
+            }
+            let capacity = target(rows.len(), matches.len(), rows.capacity(), MAX_ITEMS, 4096)?;
+            if capacity > rows.capacity() {
+                if capacity >= 131072 {
+                    ensure!(headroom(capacity * size_of::<Id>()), MemoryLimit);
                 }
-                self.matches(id, &needle)
-            })
-            .collect();
-        if cancel.load(Relaxed) {
-            return Vec::new();
+                rows.try_reserve_exact(capacity - rows.len())
+                    .map_err(|_| MemoryLimit)?;
+            }
+            rows.extend(matches);
         }
-        self.ranked
-            .par_iter()
-            .copied()
-            .filter(|&id| matched[id as usize])
-            .collect()
+        Ok(rows)
     }
 }
 
@@ -412,4 +515,66 @@ mod tests {
         assert_eq!(tree.children(0), &[b]);
         assert!(tree.search("other", &AtomicBool::new(false)).is_empty());
     }
+}
+
+#[test]
+fn over_budget_and_cancelled_builds_stop_before_sorting() {
+    let mut tree = Index::new("T:/".into());
+    for (nodes, names) in [
+        (MAX_ITEMS + 1, 0),
+        (0, MAX_NAMES + 1),
+        (usize::MAX, usize::MAX),
+    ] {
+        assert!(
+            tree.reserve_batch(nodes, names)
+                .unwrap_err()
+                .is::<MemoryLimit>()
+        );
+    }
+    assert_eq!(tree.capacity_hint(), (0, 0));
+    tree.add(0, "name", false, 9);
+    let cancel = AtomicBool::new(true);
+    assert!(tree.finish_checked(&cancel).is_err());
+    assert_eq!(tree.node(0).bytes, 0);
+    assert!(tree.order.is_empty() && tree.ranked.is_empty());
+    assert!(tree.search("name", &cancel).is_empty());
+}
+
+#[test]
+#[ignore = "isolated large-index regression"]
+fn stress_index_three_million() -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let mut tree = Index::new("T:/".into());
+    // Match the scale of a large workstation without enumerating a disk.
+    tree.reserve_batch(3_000_000, 60_000_000)?;
+    for dir in 1..=3000 {
+        tree.add(0, &format!("directory-{dir:04}"), true, 0);
+    }
+    let names: Vec<_> = (0..999).map(|n| format!("example-{n:04}.bin")).collect();
+    for parent in 1..=3000 {
+        for (i, name) in names.iter().enumerate() {
+            tree.add(
+                parent,
+                name,
+                false,
+                (parent as u64 * 997 + i as u64) % 100_000,
+            );
+        }
+    }
+    assert_eq!(tree.capacity_hint().0, 3_000_000);
+    assert!(tree.preview(&cancel).is_err());
+    tree.finish_checked(&cancel)?;
+    assert_eq!(tree.node(0).files, 2_997_000);
+    assert_eq!(tree.node(0).folders, 3000);
+    let rows = tree.search(".bin", &cancel);
+    assert_eq!(rows.len(), 2_997_000);
+    assert!(
+        rows.windows(2)
+            .all(|w| tree.node(w[0]).bytes >= tree.node(w[1]).bytes)
+    );
+    eprintln!(
+        "3M sorted and searched, private bytes {}",
+        crate::scan::private_usage().unwrap()
+    );
+    Ok(())
 }

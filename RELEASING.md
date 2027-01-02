@@ -7,6 +7,26 @@
 5. Sign the commit, annotated version tag and checksum file with the maintainer's OpenPGP key. Push the signed commit and tag. Confirm that GitHub shows the commit as verified.
 6. Create a draft release with the installer, portable ZIP, `SHA256SUMS` and `SHA256SUMS.asc`. Verify the uploaded hashes and publish. Check the download links and the public release page.
 
+## Index stability checks
+
+Run these tests in separate processes so other tests do not affect the memory samples.
+
+```powershell
+$env:RAYON_NUM_THREADS = '4'
+cargo test --release --locked stress_index_lifecycle -- --ignored --nocapture
+cargo test --release --locked stress_index_three_million -- --ignored --nocapture
+cargo test --release --locked real_ntfs_reload -- --ignored --nocapture
+```
+
+The first two use synthetic entries. The third needs a regular user and a temporary folder on a local NTFS volume with an existing change journal. Compare replay with a fresh scan after moving, deleting and adding entries, including hard links.
+
+Before publishing a scanner change, use a disposable Windows VM with a separate NTFS test volume. Record the build, memory allocation, private memory peak, handle count and elapsed time. Check each of the following.
+
+- Start a large directory scan, cancel it, restart and close the app. Check that pending work drains and the last complete snapshot remains usable.
+- Cancel the UAC prompt. Then approve elevation in a separate trial and verify the elevated window waits for a scan choice. Test MFT completion and cancellation on the test volume.
+- Exercise live file changes, tray restore and relaunch. Verify totals and compare private memory after repeated idle periods.
+- With limited VM memory, check for a clear stop message, a responsive desktop and no automatic full-drive retry. Keep the release on hold if a run stalls, memory keeps growing or results diverge.
+
 ## Preview images
 
 Use synthetic files for both Treemap and Tree view. Capture the app at 200% scale and save lossless PNGs for light and dark themes. The current previews use a 1200 × 800 layout rendered at 2400 × 1600 pixels. Capture the application surface before any desktop overlays are added. Check the original images at full size for readable labels, stray pointers and hover effects. Verify the README, website, social preview metadata and release notes all reference the new images.

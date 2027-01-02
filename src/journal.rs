@@ -98,6 +98,10 @@ impl Journal {
 
     fn read(&self, old: Cursor, p: &Progress) -> Result<Delta> {
         self.check(old)?;
+        ensure!(
+            crate::scan::headroom(64 << 20),
+            crate::index::cache::MemoryLimit
+        );
         let mut delta = Delta::default();
         let mut next = old.next;
         let mut out = vec![0; 65536];

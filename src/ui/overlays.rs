@@ -246,6 +246,7 @@ impl Tree {
                 self.live = on;
                 if !on && self.watching {
                     self.session.store(true, Relaxed);
+                    self.progress.cancel.store(true, Relaxed);
                     self.watching = false;
                 } else if on && !self.watching {
                     // The watcher must be attached before enumeration starts.

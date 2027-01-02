@@ -17,14 +17,25 @@ pub struct Batch {
     pub paths: HashSet<PathBuf>,
     pub replaced: HashSet<PathBuf>,
     pub overflow: bool,
+    bytes: usize,
     pub stopped: bool,
 }
 
 impl Batch {
+    fn invalidate(&mut self) {
+        self.paths.clear();
+        self.replaced.clear();
+        self.bytes = 0;
+        self.overflow = true;
+    }
+
     fn push(&mut self, root: &Path, excluded: Option<&Path>, mut data: &[u8]) {
+        if self.overflow {
+            return;
+        }
         loop {
             if data.len() < 12 || self.paths.len() >= 8192 {
-                self.overflow = true;
+                self.invalidate();
                 return;
             }
             let number =
@@ -33,7 +44,7 @@ impl Batch {
             let action = number(4) as u32;
             let len = number(8);
             if len == 0 || len % 2 != 0 || len > data.len() - 12 {
-                self.overflow = true;
+                self.invalidate();
                 return;
             }
             let units = data[12..12 + len]
@@ -46,17 +57,32 @@ impl Batch {
                 let path = root.join(name);
                 if path.starts_with(root) && !excluded.is_some_and(|cache| path.starts_with(cache))
                 {
-                    if matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME) {
+                    let replace =
+                        matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME);
+                    if !self.paths.contains(&path) {
+                        self.bytes += path.capacity();
+                    }
+                    if replace && !self.replaced.contains(&path) {
+                        self.bytes += path.as_os_str().len();
+                    }
+                    if self.bytes > 4 << 20 {
+                        self.invalidate();
+                        return;
+                    }
+                    if replace {
                         self.replaced.insert(path.clone());
                     }
                     self.paths.insert(path);
                 }
+            } else {
+                self.invalidate();
+                return;
             }
             if next == 0 {
                 break;
             }
             if next < 12 + len || next >= data.len() {
-                self.overflow = true;
+                self.invalidate();
                 return;
             }
             data = &data[next..];
@@ -149,6 +175,9 @@ impl Watch {
                             .lock()
                             .unwrap()
                             .push(&root, excluded.as_deref(), data);
+                        if size == 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
                     }
                 }
                 pending.lock().unwrap().stopped = true;
@@ -183,6 +212,22 @@ mod tests {
         }
         anyhow::bail!("No update")
     }
+    #[test]
+    fn long_paths_overflow_once_and_release_buffers() {
+        let root = Path::new("T:/");
+        let mut batch = Batch::default();
+        for n in 0..512 {
+            let mut record = vec![0u8; 12];
+            record[4..8].copy_from_slice(&FILE_ACTION_ADDED.to_le_bytes());
+            let name = format!("{n}/{}", "long/".repeat(1800));
+            record[8..12].copy_from_slice(&((2 * name.len()) as u32).to_le_bytes());
+            record.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+            batch.push(root, None, &record);
+        }
+        assert!(batch.overflow && batch.paths.is_empty() && batch.replaced.is_empty());
+        assert_eq!(batch.bytes, 0);
+    }
+
     #[test]
     fn loss_requires_rescan() {
         let mut batch = Batch::default();

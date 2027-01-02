@@ -53,15 +53,26 @@ fn handle_ref(file: &fs::File) -> io::Result<u64> {
     Ok(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
 }
 
+// Count owned names as well as the entry table. A count limit alone
+// permits hundreds of MiB of long UTF-8 names per reader.
+fn budget(names: &mut usize, capacity: usize, count: usize) -> io::Result<()> {
+    *names += capacity;
+    if *names + count.next_power_of_two() * size_of::<Entry>() > 64 << 20 {
+        return Err(io::Error::new(io::ErrorKind::OutOfMemory, LIMIT));
+    }
+    Ok(())
+}
+
 pub fn read(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
     let file = open(path)?;
     thread_local! {static BUF:RefCell<Vec<u64>>=RefCell::new(vec![0;8192]);}
     BUF.with_borrow_mut(|buf| {
         let mut items = Vec::new();
         let mut skipped = 0;
+        let mut names = 0;
         let mut records = 0;
         loop {
-            if p.cancel.load(Relaxed) {
+            if p.cancel.load(Relaxed) || p.limited.load(Relaxed) {
                 return Err(io::Error::other("Cancelled"));
             }
             // SAFETY: the u64 buffer is aligned for FILE_ID_BOTH_DIR_INFO.
@@ -116,6 +127,7 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
                         && let Ok(name) = String::from_utf16(units)
                         && valid_name(&name)
                     {
+                        budget(&mut names, name.capacity(), items.len() + 1)?;
                         items.push(Entry {
                             name,
                             dir: info.FileAttributes & win::FILE_ATTRIBUTE_DIRECTORY != 0,
@@ -139,11 +151,12 @@ pub fn read(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
 fn portable(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
     let mut items = Vec::new();
     let mut skipped = 0;
+    let mut names = 0;
     for (i, entry) in fs::read_dir(path)?.enumerate() {
         if i >= 500_000 || (i.is_multiple_of(4096) && !headroom(128 << 20)) {
             return Err(io::Error::new(io::ErrorKind::OutOfMemory, LIMIT));
         }
-        if p.cancel.load(Relaxed) {
+        if p.cancel.load(Relaxed) || p.limited.load(Relaxed) {
             return Err(io::Error::other("Cancelled"));
         }
         let entry = entry?;
@@ -152,6 +165,7 @@ fn portable(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
             && let Ok(name) = entry.file_name().into_string()
             && valid_name(&name)
         {
+            budget(&mut names, name.capacity(), items.len() + 1)?;
             items.push(Entry {
                 name,
                 dir: meta.is_dir(),
@@ -163,4 +177,12 @@ fn portable(path: &Path, p: &Progress) -> io::Result<(Vec<Entry>, u64)> {
         }
     }
     Ok((items, skipped))
+}
+
+#[test]
+fn directory_budget_counts_owned_name_bytes() {
+    let mut names = 0;
+    budget(&mut names, 256, 4).unwrap();
+    let error = budget(&mut names, 64 << 20, 5).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
 }

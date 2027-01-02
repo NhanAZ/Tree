@@ -40,5 +40,10 @@ jobs:
         run: cargo clippy --locked --all-targets --release -- -D warnings
       - name: Test
         run: cargo test --release --locked
+      - name: Check repeated index builds and memory retention
+        timeout-minutes: 5
+        env:
+          RAYON_NUM_THREADS: 4
+        run: cargo test --release --locked stress_index_lifecycle -- --ignored --nocapture
       - name: Compile the desktop app
         run: cargo build --release --locked

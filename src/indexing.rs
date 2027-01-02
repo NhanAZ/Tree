@@ -318,6 +318,7 @@ impl Tree {
                     let batch = deferred.take().unwrap_or_else(|| watcher.take());
                     if batch.stopped {
                         this.watching = false;
+                        this.cached = true;
                         this.notice = Some("Live updates stopped. Press F5 to reconnect.".into());
                         cx.notify();
                         session.store(true, Relaxed);
@@ -344,6 +345,9 @@ impl Tree {
                         let Ok(_work) = BUILD.lock() else {
                             return (Err(anyhow::anyhow!("Index worker stopped")), changes);
                         };
+                        if progress.cancel.load(Relaxed) {
+                            return (Err(anyhow::anyhow!("Cancelled")), changes);
+                        }
                         let result = if replay {
                             // A burst must never start a loop of full-drive scans.
                             journal::replay(&index, &progress)
@@ -388,6 +392,18 @@ impl Tree {
                                 }
                                 checkpoint = Instant::now();
                             }
+                        }
+                        Err(e)
+                            if e.is::<cache::MemoryLimit>()
+                                || e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                    io.kind() == std::io::ErrorKind::OutOfMemory
+                                }) =>
+                        {
+                            this.watching = false;
+                            this.cached = true;
+                            this.notice = Some(scan::LIMIT.into());
+                            session.store(true, Relaxed);
+                            cx.notify();
                         }
                         Err(_) if !replay => return true,
                         Err(_) => {

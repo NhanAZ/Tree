@@ -94,6 +94,15 @@ struct Tree {
     notice: Option<String>,
 }
 
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.session.store(true, Relaxed);
+        self.progress.cancel.store(true, Relaxed);
+        self.search_token.store(true, Relaxed);
+        self.cache_write.store(true, Relaxed);
+    }
+}
+
 impl Tree {
     fn new(root: PathBuf, background: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme = theme::Theme::load();
@@ -224,6 +233,7 @@ impl Tree {
         self.map_hover = None;
         self.open.clear();
         self.rows.clear();
+        self.cache_write.store(true, Relaxed);
         self.index = Arc::default();
         self.root = root.clone();
         self.partial = false;
@@ -325,26 +335,41 @@ impl Tree {
         }
         self.rows.clear();
         self.searching = true;
-        let tree = self.index.clone();
         let query = self.query.clone();
         let largest = self.view == ViewMode::Largest;
         self.search_token = Arc::default();
         let cancel = self.search_token.clone();
         cx.spawn(async move |this, cx| {
+            if !query.is_empty() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+            }
+            if cancel.load(Relaxed) {
+                return;
+            }
+            let Ok(tree) = this.update(cx, |this, _| this.index.clone()) else {
+                return;
+            };
             let flag = cancel.clone();
             let rows = cx
                 .background_executor()
                 .spawn(async move {
                     if largest {
-                        tree.largest_files(&query, &flag)
+                        Ok(tree.largest_files(&query, &flag))
                     } else {
-                        tree.search(&query, &flag)
+                        tree.try_search(&query, &flag)
                     }
                 })
                 .await;
             if !cancel.load(Relaxed) {
                 let _ = this.update(cx, |this, cx| {
-                    this.rows = rows;
+                    this.rows = rows.unwrap_or_else(|_| {
+                        this.notice = Some(
+                            "Not enough memory to show all results. Narrow the search.".into(),
+                        );
+                        Vec::new()
+                    });
                     this.selected =
                         previous.and_then(|id| this.rows.iter().position(|&item| item == id));
                     this.searching = false;
@@ -469,9 +494,11 @@ impl Tree {
         if !self.elevated
             && let Some(path) = index::cache::location(&self.root)
         {
-            let _ = std::fs::remove_file(path);
+            let _ = index::cache::invalidate(&path);
         }
         self.notice = None;
+        self.progress.cancel.store(true, Relaxed);
+        self.search_token.store(true, Relaxed);
         self.progress = Arc::default();
         let progress = self.progress.clone();
         let task = std::thread::spawn(move || delete::remove(&index, id, mode, &progress));
@@ -485,6 +512,19 @@ impl Tree {
             let outcome = task
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Deletion interrupted")));
+            // Give cancelled readers a short, non-blocking grace period.
+            for _ in 0..10 {
+                if outcome.is_err()
+                    || this
+                        .update(cx, |this, _| Arc::strong_count(&this.index) == 1)
+                        .unwrap_or(true)
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.deleting = None;
                 let complete = outcome.is_ok();
@@ -507,7 +547,16 @@ impl Tree {
                     }
                     cx.notify();
                 } else {
-                    this.rescan(cx);
+                    // A failed deletion may be partial. Don't automatically
+                    // launch an expensive drive scan or allow stale deletions.
+                    this.session.store(true, Relaxed);
+                    this.watching = false;
+                    this.cached = true;
+                    this.search(cx);
+                    this.notice
+                        .get_or_insert_default()
+                        .push_str(". Read only. Press F5 to refresh.");
+                    cx.notify();
                 }
             });
         })
