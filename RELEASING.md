@@ -18,7 +18,9 @@ cargo test --release --locked stress_index_three_million -- --ignored --nocaptur
 cargo test --release --locked real_ntfs_reload -- --ignored --nocapture
 ```
 
-The first two use synthetic entries. The third needs a regular user and a temporary folder on a local NTFS volume with an existing change journal. Compare replay with a fresh scan after moving, deleting and adding entries, including hard links.
+On pushes, Windows CI also runs `hosted_ntfs_volume` on the hosted runner’s separate scratch drive. It checks the size and record number of a test file and cancels a second MFT read. The test refuses to scan the system drive.
+
+The first two local tests use synthetic entries. The third needs a regular user and a temporary folder on a local NTFS volume with an existing change journal. Compare replay with a fresh scan after moving, deleting and adding entries, including hard links.
 
 Before publishing a scanner change, use a disposable Windows VM with a separate NTFS test volume. Record the build, memory allocation, private memory peak, handle count and elapsed time. Check each of the following.
 
@@ -36,8 +38,8 @@ Use synthetic files for both Treemap and Tree view. Capture the app at 200% scal
 Example signing commands for this release follow. Never place a private key or its passphrase in this repository.
 
 ```powershell
-git tag -s v0.1.0 -m "Tree 0.1.0"
-git verify-tag v0.1.0
+git tag -s v0.2.0 -m "Tree 0.2.0"
+git verify-tag v0.2.0
 gpg --armor --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
 gpg --verify dist/SHA256SUMS.asc dist/SHA256SUMS
 ```

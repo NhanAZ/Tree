@@ -20,7 +20,7 @@ gpg --import NhanAZ.gpg
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
 
-The release signing fingerprint for v0.1.0 is `90E4 A7A4 86A5 26C9 64C9 9857 20B7 4349 E165 5484`. Git commits, version tags and the checksum list are signed with OpenPGP. The Windows executables in v0.1.0 do not carry an Authenticode signature. A matching digest and a valid signature establish provenance, without guaranteeing software safety.
+The OpenPGP signing fingerprint for v0.1.0 and v0.2.0 is `90E4 A7A4 86A5 26C9 64C9 9857 20B7 4349 E165 5484`. Git commits, version tags and the checksum list are signed with OpenPGP. Neither release includes Authenticode signatures for the Windows executables. A matching digest and a valid signature establish provenance, without guaranteeing software safety.
 
 ## File access
 
